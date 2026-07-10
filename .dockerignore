@@ -1,0 +1,8 @@
+**/__pycache__/
+**/*.pyc
+*.wav
+*.csv
+*.log
+.git
+.pytest_cache
+IMPLEMENTATION_PLAN.md

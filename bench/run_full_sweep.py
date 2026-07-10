@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Full sweep: char_length x concurrency, non-continuous-batching server.
+
+Loops concurrency ASCENDING on the outer loop (so each new batch-size/
+CUDA-graph shape only pays its one-time compile cost once, on the first
+char-length it hits), and char_length on the inner loop.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import subprocess
+import sys
+
+TEXTS = {
+    50: "नमस्ते जी, thank you for calling, कैसे मदद करूँ?",
+    100: "नमस्ते जी, thank you for calling our support line today, मैं आपकी किस प्रकार सहायता कर सकता हूँ?",
+    150: "नमस्ते जी, thank you for calling our customer support line today, मैं आपकी सहायता करने में बहुत खुशी होगी, please share your order number now.",
+    200: "नमस्ते जी, thank you so much for calling our customer support line today, मुझे आपकी सहायता करने में बहुत ज़्यादा खुशी होगी, could you please share your order number with me right now अभी?",
+}
+
+CONCURRENCIES = [1, 2, 4, 8, 16, 32, 64, 128]
+
+
+def num_requests_for(c: int) -> int:
+    return 128
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://localhost:8000")
+    ap.add_argument("--max-new-tokens", type=int, default=400)
+    ap.add_argument("--warmup", type=int, default=3)
+    ap.add_argument("--out-csv", default="bench/phase4_full_sweep.csv")
+    args = ap.parse_args()
+
+    rows = []
+    for c in CONCURRENCIES:
+        nr = num_requests_for(c)
+        for length in sorted(TEXTS.keys()):
+            text = TEXTS[length]
+            per_csv = f"/tmp/_sweep_{length}_{c}.csv"
+            cmd = [
+                sys.executable, "/home/ubuntu/Amartya/higgs/benchmark.py",
+                "--url", args.url, "--text", text,
+                "--concurrency", str(c),
+                "--num-requests", str(nr),
+                "--warmup", str(args.warmup),
+                "--max-new-tokens", str(args.max_new_tokens),
+                "--temperature", "0.75", "--top-k", "50",
+                "--out-csv", per_csv,
+            ]
+            print(f"=== char_length={length} concurrency={c} num_requests={nr} ===", flush=True)
+            subprocess.run(cmd, check=True)
+            with open(per_csv) as f:
+                reader = csv.DictReader(f)
+                for r in reader:
+                    r["char_length_target"] = length
+                    r["char_length_actual"] = len(text)
+                    rows.append(r)
+
+    fieldnames = ["char_length_target", "char_length_actual"] + [
+        k for k in rows[0].keys() if k not in ("char_length_target", "char_length_actual")
+    ]
+    with open(args.out_csv, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"\nCombined sheet saved to {args.out_csv}")
+
+
+if __name__ == "__main__":
+    main()

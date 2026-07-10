@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Open-loop TTFT load test: Poisson arrivals at a target RPS (matches the
+real 'N concurrency @ R RPS' SLO better than a fixed thread pool firing all at
+once). Reports TTFT percentiles, achieved RPS, and max in-flight."""
+from __future__ import annotations
+import argparse, random, threading, time
+import requests
+
+IN = ("मैंने आज सुबह जल्दी उठकर पूरे घर की अच्छी तरह सफाई की, फिर सबके लिए गरम "
+      "नाश्ता बनाया और थोड़ी देर बगीचे में टहलने भी गया।")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://localhost:8000/v1/audio/speech")
+    ap.add_argument("--rps", type=float, default=15.0)
+    ap.add_argument("--duration", type=float, default=40.0)
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--input", default=IN)
+    args = ap.parse_args()
+    payload = {"input": args.input, "stream": True, "response_format": "pcm",
+               "max_new_tokens": 1024, "temperature": 0.8, "top_k": 50, "seed": args.seed}
+
+    # warmup
+    for _ in range(args.warmup):
+        try:
+            with requests.post(args.url, json=payload, stream=True, timeout=60) as r:
+                for _ in r.iter_content(4096): pass
+        except Exception: pass
+
+    ttfts, e2es, errors = [], [], []
+    inflight = 0; max_inflight = 0
+    lock = threading.Lock()
+    def worker(tsub):
+        nonlocal inflight, max_inflight
+        with lock:
+            inflight += 1; max_inflight = max(max_inflight, inflight)
+        t = time.perf_counter(); ttfb = None; nb = 0
+        try:
+            with requests.post(args.url, json=payload, stream=True, timeout=120) as r:
+                if r.status_code >= 400:
+                    errors.append(r.status_code)
+                else:
+                    for ch in r.iter_content(4096):
+                        if ch:
+                            if ttfb is None: ttfb = time.perf_counter() - t
+                            nb += len(ch)
+                    if ttfb is not None:
+                        ttfts.append(ttfb); e2es.append(time.perf_counter() - t)
+        except Exception as e:
+            errors.append(str(e)[:40])
+        finally:
+            with lock: inflight -= 1
+
+    rng = random.Random(args.seed)
+    threads = []
+    start = time.perf_counter(); n = 0
+    end = start + args.duration
+    while time.perf_counter() < end:
+        tsub = time.perf_counter()
+        th = threading.Thread(target=worker, args=(tsub,)); th.start(); threads.append(th); n += 1
+        # exponential inter-arrival for Poisson process
+        time.sleep(rng.expovariate(args.rps))
+    for th in threads: th.join()
+    wall = time.perf_counter() - start
+
+    def pct(v, p):
+        if not v: return float('nan')
+        v = sorted(v); k = (len(v)-1)*p/100; lo=int(k); hi=min(lo+1,len(v)-1)
+        return v[lo]*(1-(k-lo)) + v[hi]*(k-lo)
+    print(f"target_rps={args.rps} sent={n} ok={len(ttfts)} err={len(errors)} "
+          f"wall={wall:.1f}s achieved_rps={len(ttfts)/wall:.2f} max_inflight={max_inflight}")
+    if ttfts:
+        print(f"TTFT ms: avg={sum(ttfts)/len(ttfts)*1000:.0f} p50={pct(ttfts,50)*1000:.0f} "
+              f"p90={pct(ttfts,90)*1000:.0f} p95={pct(ttfts,95)*1000:.0f} p99={pct(ttfts,99)*1000:.0f}")
+        print(f"E2E  s : p50={pct(e2es,50):.2f} p90={pct(e2es,90):.2f} p99={pct(e2es,99):.2f}")
+    if errors:
+        print("errors sample:", errors[:5])
+
+if __name__ == "__main__":
+    main()

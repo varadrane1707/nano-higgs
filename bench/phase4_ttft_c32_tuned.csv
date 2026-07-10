@@ -1,0 +1,2 @@
+concurrency,num_requests,completed,failed,wall_clock_s,throughput_req_per_s,ttfb_avg_s,ttfb_p50_s,ttfb_p90_s,ttfb_p95_s,ttfb_p99_s,e2e_avg_s,e2e_p50_s,e2e_p90_s,e2e_p95_s,e2e_p99_s,rtf_avg (process_s/generated_s)
+32,32,32,0,1.794969,17.827602,0.189576,0.188662,0.200127,0.200982,0.201953,1.274992,1.291854,1.543157,1.635997,1.737223,0.29979
