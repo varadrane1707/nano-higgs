@@ -30,7 +30,7 @@ from typing import Any, Callable
 import flashinfer
 import torch
 
-from nano_higgs.engine.decode_graph import DecodeCudaGraph
+from nano_higgs.engine.decode_graph import DecodeCudaGraph, PrefillCudaGraph
 from nano_higgs.layers.paged_attention import (
     PagedKVPool,
     PageTable,
@@ -80,8 +80,26 @@ class ContinuousEngine:
         max_num_pages: int | None = None,
         initial_codec_chunk_frames: int = 1,
         stream_stride: int = 75,
-        decode_graph_batch_sizes: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
+        decode_graph_batch_sizes: tuple[int, ...] | None = None,
+        prefill_graph_buckets: tuple[int, ...] = (32, 48, 64, 96, 128),
+        prefill_graph_burst_sizes: tuple[int, ...] = (1, 2, 3, 4, 6, 8),
+        warmup_batch_sizes: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 16, 24, 32, 48, 64, 96, 128),
+        warmup_text: str = (
+            "Thank you for calling our support line today, how can I help "
+            "you with your account?"
+        ),
     ) -> None:
+        # Default to EVERY batch size 1..max_num_seqs, not just powers of two.
+        # Under real continuous-batching churn (one request finishes, another
+        # is admitted) the active count is almost never a power of two, so a
+        # sparse {1,2,4,8,16,32,64} set means most steady-state ticks miss the
+        # graph and fall back to eager `forward_extend` -- which is where the
+        # RPS loss vs. the dense/CUDA-graph'd path actually comes from (see
+        # decode_graph.py's own profiling: ~31.5ms eager dispatch/tick vs
+        # ~3.5ms graphed at batch=32 -- an ~9x per-tick difference, paid on
+        # every miss). Capturing every size is a one-time startup cost.
+        if decode_graph_batch_sizes is None:
+            decode_graph_batch_sizes = tuple(range(1, max_num_seqs + 1))
         self.runner = runner
         self.model = runner.model
         self.cfg = runner.cfg
@@ -132,7 +150,7 @@ class ContinuousEngine:
             graph = DecodeCudaGraph(
                 self.model, self.cfg, self.pool.kv_cache, batch_size=bs,
                 max_pages_per_seq=max_pages_per_seq, page_size=page_size,
-                device=self.dev, dtype=self.dt,
+                device=self.dev, dtype=self.dt, workspace=self.workspace,
             )
             dummy_pages = self.pool.alloc(bs)
             graph.capture(dummy_pages)
@@ -140,15 +158,100 @@ class ContinuousEngine:
             self._decode_graphs[bs] = graph
             logger.info("ContinuousEngine: captured decode CUDA graph for batch_size=%d", bs)
 
+        # CUDA-graph-captured prefill for a BURST of `B` simultaneous
+        # new-admissions (B in `prefill_graph_burst_sizes`), each padded to a
+        # bucket length (in `prefill_graph_buckets`, picked to cover typical
+        # TTS prompt lengths: ~33 tokens for a 50-char Hindi/English prompt,
+        # ~57 for 100-char, ~67 for 150-char, ~87 for 200-char). B=1 is the
+        # single-admission case; small B>1 covers Poisson-arrival clustering
+        # (2-8 simultaneous admissions is common even at moderate RPS -- see
+        # `PrefillCudaGraph`'s docstring for why this was reverted once under
+        # closed-loop testing and re-added after open-loop testing showed a
+        # different picture). A burst larger than every captured size, or any
+        # prompt longer than every bucket, falls back to eager `_tick`.
+        self._prefill_graphs: dict[tuple[int, int], PrefillCudaGraph] = {}
+        for burst in sorted(set(prefill_graph_burst_sizes)):
+            if burst > max_num_seqs:
+                continue
+            for bucket in sorted(set(prefill_graph_buckets)):
+                graph = PrefillCudaGraph(
+                    self.model, self.cfg, self.pool.kv_cache,
+                    batch_size=burst, bucket_len=bucket,
+                    page_size=page_size, device=self.dev, dtype=self.dt,
+                    workspace=self.workspace,
+                )
+                dummy_pages = self.pool.alloc(burst * graph.P)
+                graph.capture(dummy_pages)
+                self.pool.free(dummy_pages)
+                self._prefill_graphs[(burst, bucket)] = graph
+                logger.info(
+                    "ContinuousEngine: captured prefill CUDA graph for "
+                    "burst=%d bucket_len=%d", burst, bucket,
+                )
+
         self.admission_queue: "queue.Queue[AdmissionRequest]" = queue.Queue()
         # Slots that have been flush()'ed (finishing) but whose tail chunk
         # hasn't resolved yet -- excluded from decode ticks; the NEXT poll()
         # result for one of these IS its final chunk (vocoder.stream executes
         # in launch order, and nothing new is ever launched for these slots).
         self._pending_final_slots: set[int] = set()
+
+        # Real-execution warmup: graph *capture* above only exercises the
+        # backbone+head forward via dummy data fed straight into
+        # `_forward_once` -- it never touches `embed_codes`, the sampler, or
+        # the vocoder/codec. bench/profile_burst_admission.py measured a
+        # single `aten::index_select` call costing ~48ms of CPU time (vs
+        # ~6.5us of actual CUDA time) on the FIRST real batch=32 decode tick
+        # in a fresh process -- a classic first-touch cost (CUDA caching
+        # allocator seeing a new tensor byte-size, ATen dispatch-key setup
+        # for a new shape) that graph capture's dummy-data warmup never pays
+        # because it bypasses this code path entirely. Running real
+        # admissions through the full pipeline once per batch size here pays
+        # that cost at startup instead of on live traffic.
+        self._warmup_real(list(warmup_batch_sizes), warmup_text)
+
         self.ready_event = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def _warmup_real(
+        self, batch_sizes: list[int], warm_text: str, warmup_ticks: int = 10,
+    ) -> None:
+        def _noop_chunk(wav: torch.Tensor, is_final: bool) -> None:
+            pass
+
+        for b in sorted(set(batch_sizes)):
+            if b > len(self.free_slots):
+                continue
+            slot_indices = [
+                self._assign(AdmissionRequest(
+                    request_id=f"__warmup_{b}_{i}", text=warm_text,
+                    max_new_tokens=warmup_ticks + 2, temperature=0.75,
+                    top_k=50, on_chunk=_noop_chunk,
+                ))
+                for i in range(b)
+            ]
+            self._admit_and_prefill(slot_indices)
+            for _ in range(warmup_ticks):
+                active = [i for i in slot_indices if i not in self._pending_final_slots]
+                if not active:
+                    break
+                self._tick(active)
+
+            # Drain the vocoder's async stream so finished slots' final
+            # chunks resolve and get freed via _harvest's normal path; force
+            # -free any stragglers so a slow codec decode never leaks a slot.
+            for _ in range(20):
+                self._harvest()
+                if all(not self.slots[i].active for i in slot_indices):
+                    break
+                time.sleep(0.01)
+            for slot_idx in slot_indices:
+                self._pending_final_slots.discard(slot_idx)
+                if self.slots[slot_idx].active:
+                    self._free_slot(slot_idx)
+
+        logger.info("ContinuousEngine: real-execution warmup done for batch sizes %s", batch_sizes)
 
     def submit(self, req: AdmissionRequest) -> None:
         self.admission_queue.put(req)
@@ -159,16 +262,32 @@ class ContinuousEngine:
         self.ready_event.set()
         while True:
             try:
-                self._admit_new()
+                # New admissions are prefilled in their OWN tick, isolated
+                # from the steady-state batch: `_tick` forces the eager
+                # (uncaptured) path whenever ANY slot it's given still needs
+                # its (multi-token) prompt prefill (see `_tick`'s
+                # `pure_decode` check). Merging a fresh admission into the
+                # same tick as the rest of the running batch used to force
+                # the WHOLE batch through that ~9x-slower eager path on every
+                # tick that had an arrival -- at sustained load, most of them.
+                # Ticking the new admission(s) alone pays that eager cost for
+                # just the new request(s); by the next tick they no longer
+                # need_prefill, so the (unrelated, already-running) batch
+                # stays on the CUDA-graph decode path uninterrupted.
+                new_slots = self._admit_new()
+                if new_slots:
+                    self._admit_and_prefill(new_slots)
+
                 decode_slots = [
                     i for i, s in enumerate(self.slots)
-                    if s.active and i not in self._pending_final_slots
+                    if s.active and i not in self._pending_final_slots and i not in new_slots
                 ]
                 any_active = any(s.active for s in self.slots)
                 if not decode_slots:
                     if not any_active:
                         req = self.admission_queue.get()  # block until something arrives
-                        self._assign(req)
+                        slot_idx = self._assign(req)
+                        self._admit_and_prefill([slot_idx])
                         continue
                     # Only pending-final slots remain (awaiting their tail
                     # chunk) -- nothing to decode, just keep harvesting.
@@ -179,15 +298,17 @@ class ContinuousEngine:
             except Exception:
                 logger.exception("ContinuousEngine tick failed")
 
-    def _admit_new(self) -> None:
+    def _admit_new(self) -> list[int]:
+        new_slots: list[int] = []
         while self.free_slots:
             try:
                 req = self.admission_queue.get_nowait()
             except queue.Empty:
-                return
-            self._assign(req)
+                break
+            new_slots.append(self._assign(req))
+        return new_slots
 
-    def _assign(self, req: AdmissionRequest) -> None:
+    def _assign(self, req: AdmissionRequest) -> int:
         slot_idx = self.free_slots.pop()
         slot = self.slots[slot_idx]
         slot.page_table = PageTable(self.page_size)
@@ -209,6 +330,7 @@ class ContinuousEngine:
         self.vocoder.reset([slot_idx])
         if req.seed is not None:
             torch.manual_seed(req.seed)
+        return slot_idx
 
     def _free_slot(self, slot_idx: int) -> None:
         slot = self.slots[slot_idx]
@@ -219,6 +341,72 @@ class ContinuousEngine:
         slot.on_chunk = None
         self.free_slots.append(slot_idx)
         self.vocoder.clear(slot_idx)
+
+    def _pick_prefill_graph(self, burst_size: int, max_prompt_len: int) -> PrefillCudaGraph | None:
+        best: PrefillCudaGraph | None = None
+        for (b, bucket), graph in self._prefill_graphs.items():
+            if b == burst_size and max_prompt_len <= bucket:
+                if best is None or bucket < best.L:
+                    best = graph
+        return best  # None -> burst size not captured, or longer than every bucket
+
+    def _admit_and_prefill(self, new_slots: list[int]) -> None:
+        """Dispatch newly-admitted slot(s) to the graphed burst-prefill path
+        when possible (exact burst size captured AND every prompt in the
+        burst fits some bucket), else the eager `_tick` fallback -- a burst
+        larger than every captured size, or a prompt longer than every
+        bucket. See `PrefillCudaGraph`/`_pick_prefill_graph`."""
+        max_len = max(self.slots[i].prompt_len for i in new_slots)
+        graph = self._pick_prefill_graph(len(new_slots), max_len)
+        if graph is not None:
+            self._prefill_burst_graphed(new_slots, graph)
+        else:
+            self._tick(new_slots)
+
+    @torch.no_grad()
+    def _prefill_burst_graphed(self, slot_indices: list[int], graph: PrefillCudaGraph) -> None:
+        assert len(slot_indices) == graph.B
+        L = graph.L
+        embeds_padded = torch.zeros(graph.B * L, self.cfg.hidden_size, device=self.dev, dtype=self.dt)
+        kv_indices_parts: list[torch.Tensor] = []
+        real_lens: list[int] = []
+
+        for i, slot_idx in enumerate(slot_indices):
+            slot = self.slots[slot_idx]
+            real_len = slot.prompt_len
+            real_lens.append(real_len)
+            ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=self.dev)
+            emb = self.model.embed_text(ids).squeeze(0).to(self.dt)  # [real_len, D]
+            embeds_padded[i * L : i * L + real_len] = emb
+
+            # Pages for the FULL bucket (`L` tokens, not just `real_len`) --
+            # `PrefillCudaGraph`'s docstring explains why writing (then
+            # discarding) padding KV is safe. Table starts empty (fresh
+            # admission), so this allocates exactly `graph.P` pages.
+            n_pages = slot.page_table.pages_needed_for(L)
+            slot.page_table.pages.extend(self.pool.alloc(n_pages))
+            kv_indices_parts.append(
+                torch.tensor(slot.page_table.pages, device=self.dev, dtype=torch.int32)
+            )
+
+        kv_indices_concat = torch.cat(kv_indices_parts, dim=0)
+        hidden_full = graph.replay(embeds_padded, kv_indices_concat)
+
+        hidden_last = torch.cat(
+            [hidden_full[i * L + real_lens[i] - 1 : i * L + real_lens[i]]
+             for i in range(graph.B)],
+            dim=0,
+        )
+        logits = self.model.head(hidden_last)
+
+        for i, slot_idx in enumerate(slot_indices):
+            slot = self.slots[slot_idx]
+            # Real logical length -- the next real decode step overwrites
+            # the [real_len, L) padding KV in place before anything reads it.
+            slot.page_table.length = real_lens[i]
+            slot.needs_prefill = False
+
+        self._apply_step(slot_indices, logits)
 
     @torch.no_grad()
     def _tick(self, decode_slots: list[int]) -> None:
@@ -231,9 +419,32 @@ class ContinuousEngine:
             self.slots[i].needs_prefill for i in decode_slots
         )
 
-        embeds_list: list[torch.Tensor] = []
-        req_list: list[tuple[PageTable, int]] = []
-        for slot_idx in decode_slots:
+        # Batch all decode-only slots' embed_codes gather into ONE call
+        # instead of one per slot -- measured 5.2x faster on this phase alone
+        # (bench/profile_decode_step_breakdown.py: 2.09ms->0.40ms at batch=32,
+        # 3.62ms->0.69ms at batch=64), and the win grows with batch size (a
+        # separate small embedding-lookup kernel launch per slot vs one
+        # launch for the whole tick). This is the common case: `decode_slots`
+        # here already excludes freshly-admitted slots (see
+        # `_admit_and_prefill`), so a mixed prefill+decode tick is the rare
+        # eager-fallback path, not steady state.
+        decode_only_positions = [
+            i for i, slot_idx in enumerate(decode_slots)
+            if not self.slots[slot_idx].needs_prefill
+        ]
+        decode_only_embeds: torch.Tensor | None = None
+        if decode_only_positions:
+            decode_only_slot_idxs = torch.tensor(
+                [decode_slots[i] for i in decode_only_positions],
+                dtype=torch.long, device=self.dev,
+            )
+            last_batch = self.sampler_pool.last_codes[decode_only_slot_idxs]  # [K, N]
+            decode_only_embeds = self.model.embed_codes(last_batch).to(self.dt)  # [K, D]
+
+        embeds_list: list[torch.Tensor | None] = [None] * len(decode_slots)
+        req_list: list[tuple[PageTable, int] | None] = [None] * len(decode_slots)
+        decode_only_cursor = 0
+        for i, slot_idx in enumerate(decode_slots):
             slot = self.slots[slot_idx]
             if slot.needs_prefill:
                 ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=self.dev)
@@ -241,14 +452,14 @@ class ContinuousEngine:
                 n_new = emb.shape[0]
                 slot.needs_prefill = False
             else:
-                last = self.sampler_pool.last_codes[slot_idx : slot_idx + 1]
-                emb = self.model.embed_codes(last).to(self.dt)  # [1, D]
+                emb = decode_only_embeds[decode_only_cursor : decode_only_cursor + 1]
+                decode_only_cursor += 1
                 n_new = 1
-            embeds_list.append(emb)
+            embeds_list[i] = emb
             n_pages = slot.page_table.pages_needed_for(slot.page_table.length + n_new)
             slot.page_table.pages.extend(self.pool.alloc(n_pages))
             slot.page_table.length += n_new
-            req_list.append((slot.page_table, n_new))
+            req_list[i] = (slot.page_table, n_new)
 
         embeds_flat = torch.cat(embeds_list, dim=0).to(self.dt)
         meta = build_extend_metadata(req_list, self.dev)
@@ -269,6 +480,10 @@ class ContinuousEngine:
             hidden_last = hidden_flat[last_idx]
             logits = self.model.head(hidden_last)
 
+        self._apply_step(decode_slots, logits)
+
+    @torch.no_grad()
+    def _apply_step(self, decode_slots: list[int], logits: torch.Tensor) -> None:
         active_t = torch.tensor(decode_slots, dtype=torch.long, device=self.dev)
         pool = self.sampler_pool
         delay = pool.delay_count[active_t]

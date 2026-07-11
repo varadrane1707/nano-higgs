@@ -22,6 +22,11 @@ class HiggsConfig:
         "HIGGS_MODEL_PATH", "bosonai/higgs-audio-v3-tts-4b"
     )
     dtype: str = "bfloat16"
+    # FP8 (W8A8, e4m3) for the 7 per-layer linear projections (q/k/v/o/
+    # gate/up/down); see nano_higgs/layers/fp8_linear.py. Off by default --
+    # must be explicitly opted into after validating accuracy on your
+    # checkpoint (bench/test_fp8_backbone_cosine.py).
+    use_fp8: bool = os.environ.get("HIGGS_USE_FP8", "0") == "1"
     num_codebooks: int = 8
     codebook_size: int = 1026  # includes BOC(1024)/EOC(1025)
     # Qwen3-4B backbone dims (from config.json, cross-checked at load).

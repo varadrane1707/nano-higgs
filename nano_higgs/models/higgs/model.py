@@ -73,6 +73,8 @@ def _higgs_gqa_sdpa_attention_forward(
 AttentionInterface.register(_HIGGS_GQA_SDPA, _higgs_gqa_sdpa_attention_forward)
 
 from nano_higgs.config import HiggsConfig
+from nano_higgs.layers.fp8_linear import FP8Linear
+from nano_higgs.layers.fp8_triton_kernels import rmsnorm_fp8_quant
 from nano_higgs.models.higgs.delay_pattern import resolve_checkpoint, truncate_rope_to_bf16
 from nano_higgs.models.higgs.fused_codebook import (
     HiggsFusedMultiTextEmbedding,
@@ -122,6 +124,13 @@ class HiggsModel(nn.Module):
         model.load_weights(resolve_checkpoint(cfg.model_path))
         model = model.to(device=cfg.device, dtype=model._dtype).eval()
         truncate_rope_to_bf16(model.backbone)  # match Higgs bf16-trained RoPE
+        if cfg.use_fp8:
+            from nano_higgs.layers.fp8_linear import convert_backbone_to_fp8
+            n = convert_backbone_to_fp8(model.backbone)
+            import logging
+            logging.getLogger(__name__).info(
+                "HiggsModel: converted %d backbone layers to FP8 (W8A8)", n
+            )
         return model
 
     @torch.no_grad()
@@ -341,14 +350,29 @@ class HiggsModel(nn.Module):
         kv_indptr = extend_meta["kv_indptr"]
         kv_last_page_len = extend_meta["kv_last_page_len"]
 
+        nnz = h.shape[0]
         for layer_idx, layer in enumerate(self.backbone.layers):
             residual = h
-            hn = layer.input_layernorm(h)
             attn = layer.self_attn
-            nnz = hn.shape[0]
-            q = attn.q_norm(attn.q_proj(hn).view(nnz, -1, attn.head_dim))
-            k = attn.k_norm(attn.k_proj(hn).view(nnz, -1, attn.head_dim))
-            v = attn.v_proj(hn).view(nnz, -1, attn.head_dim)
+
+            # FP8 path: fuse input_layernorm's RMSNorm with the per-row FP8
+            # quantize into ONE kernel, computed ONCE and reused for q/k/v_proj
+            # (all three read the identical normed input) -- see
+            # nano_higgs/layers/fp8_triton_kernels.py for why this is required
+            # (a naive per-projection quantize measured as a REGRESSION, see
+            # bench/test_fp8_decode_graph_speed.py).
+            if isinstance(attn.q_proj, FP8Linear):
+                hn_fp8, hn_scale = rmsnorm_fp8_quant(
+                    h, layer.input_layernorm.weight, layer.input_layernorm.variance_epsilon,
+                )
+                q = attn.q_norm(attn.q_proj.forward_prequantized(hn_fp8, hn_scale).view(nnz, -1, attn.head_dim))
+                k = attn.k_norm(attn.k_proj.forward_prequantized(hn_fp8, hn_scale).view(nnz, -1, attn.head_dim))
+                v = attn.v_proj.forward_prequantized(hn_fp8, hn_scale).view(nnz, -1, attn.head_dim)
+            else:
+                hn = layer.input_layernorm(h)
+                q = attn.q_norm(attn.q_proj(hn).view(nnz, -1, attn.head_dim))
+                k = attn.k_norm(attn.k_proj(hn).view(nnz, -1, attn.head_dim))
+                v = attn.v_proj(hn).view(nnz, -1, attn.head_dim)
             q, k = self._apply_rope_flat(q, k, cos, sin)
 
             kv_cache = kv_cache_at_layer[layer_idx]
@@ -358,12 +382,21 @@ class HiggsModel(nn.Module):
             )
             attn_out = prefill_wrapper.run(q, kv_cache)  # [nnz, H, D]
             attn_out = attn_out.reshape(nnz, -1)
-            attn_out = attn.o_proj(attn_out)
+            attn_out = attn.o_proj(attn_out)  # FP8Linear.forward() quantizes its own input if converted
             h = residual + attn_out
 
             residual = h
-            h = layer.post_attention_layernorm(h)
-            h = layer.mlp(h)
-            h = residual + h
+            mlp = layer.mlp
+            if isinstance(mlp.gate_proj, FP8Linear):
+                hn2_fp8, hn2_scale = rmsnorm_fp8_quant(
+                    h, layer.post_attention_layernorm.weight,
+                    layer.post_attention_layernorm.variance_epsilon,
+                )
+                gate = mlp.gate_proj.forward_prequantized(hn2_fp8, hn2_scale)
+                up = mlp.up_proj.forward_prequantized(hn2_fp8, hn2_scale)
+                h2 = mlp.down_proj(mlp.act_fn(gate) * up)  # down_proj quantizes its own input if converted
+            else:
+                h2 = mlp(layer.post_attention_layernorm(h))
+            h = residual + h2
 
         return self.backbone.norm(h)

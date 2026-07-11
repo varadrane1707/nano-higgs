@@ -29,9 +29,9 @@ def num_requests_for(c: int) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://localhost:8000")
-    ap.add_argument("--max-new-tokens", type=int, default=400)
+    ap.add_argument("--max-new-tokens", type=int, default=300)
     ap.add_argument("--warmup", type=int, default=3)
-    ap.add_argument("--out-csv", default="bench/phase4_full_sweep.csv")
+    ap.add_argument("--out-csv", default="/home/key/Amartya/nano-higgs/benchx/phase4_full_sweep_rtx_6000_pro.csv")
     args = ap.parse_args()
 
     rows = []
@@ -41,7 +41,7 @@ def main() -> None:
             text = TEXTS[length]
             per_csv = f"/tmp/_sweep_{length}_{c}.csv"
             cmd = [
-                sys.executable, "/home/ubuntu/Amartya/higgs/benchmark.py",
+                sys.executable, "/home/key/Amartya/nano-higgs/bench/benchmark.py",
                 "--url", args.url, "--text", text,
                 "--concurrency", str(c),
                 "--num-requests", str(nr),

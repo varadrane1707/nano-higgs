@@ -27,13 +27,22 @@
 
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS base
 
-# devel (not runtime) base: flashinfer JIT-compiles any kernel not covered by
-# its shipped AOT cubins for the GPU it actually finds at container start --
-# on a new-to-flashinfer arch like sm_120 this JIT fallback is the difference
-# between "just works" and "ImportError: no kernel for this arch". Needs nvcc.
+ENV DEBIAN_FRONTEND=noninteractive
+
+# python3.12-dev supplies /usr/include/python3.12/Python.h.
+# build-essential supplies gcc, g++, make, and related build tools needed
+# by Triton/PyTorch Inductor runtime compilation.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3.12 python3.12-venv python3-pip \
-        libsndfile1 ffmpeg curl \
+        python3.12 \
+        python3.12-dev \
+        python3.12-venv \
+        python3-pip \
+        build-essential \
+        ninja-build \
+        pkg-config \
+        libsndfile1 \
+        ffmpeg \
+        curl \
     && rm -rf /var/lib/apt/lists/*
 
 RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
@@ -42,10 +51,10 @@ RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1
 WORKDIR /app
 
 COPY requirements.txt .
-# torch/torchaudio/torchvision from the cu130 wheel index (matches the CUDA
-# 13.0 base); everything else from PyPI. --index-url first so torch resolves
-# from there, --extra-index-url lets pip still reach PyPI for the rest.
-RUN pip install --no-cache-dir --break-system-packages \
+
+RUN python3 -m pip install \
+        --no-cache-dir \
+        --break-system-packages \
         --index-url https://download.pytorch.org/whl/cu130 \
         --extra-index-url https://pypi.org/simple \
         -r requirements.txt
@@ -53,24 +62,27 @@ RUN pip install --no-cache-dir --break-system-packages \
 COPY nano_higgs ./nano_higgs
 COPY bench ./bench
 
-# host/port are NOT env-configurable (HiggsConfig hardcodes 0.0.0.0:8000,
-# unlike model_path) -- 8000 is what's actually exposed/healthchecked below.
 ENV PYTHONPATH=/app \
     HF_HOME=/root/.cache/huggingface \
     HF_HUB_OFFLINE=0 \
     TRANSFORMERS_OFFLINE=0 \
     PYTORCH_ALLOC_CONF=expandable_segments:True \
+    TORCHINDUCTOR_CACHE_DIR=/root/.cache/torch/inductor \
     CUDA_VISIBLE_DEVICES=0 \
     HIGGS_MODEL_PATH=bosonai/higgs-audio-v3-tts-4b \
     HIGGS_CONTINUOUS_BATCHING=0 \
     HIGGS_MAX_NUM_SEQS=64
 
+RUN mkdir -p \
+        /root/.cache/huggingface \
+        /root/.cache/torch/inductor
+
+# Fail the Docker build immediately if Python.h is still unavailable.
+RUN test -f /usr/include/python3.12/Python.h \
+    && python3 -c "import sysconfig; print(sysconfig.get_paths()['include'])"
+
 EXPOSE 8000
 
-# create_app()/create_app_continuous() block on warmup (CUDA-graph capture,
-# or continuous-engine decode-graph capture) and only register /health
-# afterwards -- a 200 here means the model is actually warm, not just that
-# the process is alive.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1
 

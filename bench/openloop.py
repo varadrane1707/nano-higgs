@@ -17,9 +17,13 @@ def main():
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--input", default=IN)
+    ap.add_argument("--max-new-tokens", type=int, default=1024)
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top-k", type=int, default=50)
     args = ap.parse_args()
     payload = {"input": args.input, "stream": True, "response_format": "pcm",
-               "max_new_tokens": 1024, "temperature": 0.8, "top_k": 50, "seed": args.seed}
+               "max_new_tokens": args.max_new_tokens, "temperature": args.temperature,
+               "top_k": args.top_k, "seed": args.seed}
 
     # warmup
     for _ in range(args.warmup):
