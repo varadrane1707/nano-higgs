@@ -92,7 +92,43 @@ docker run --gpus all -p 8000:8000 \
   -v $HOME/.cache/huggingface:/root/.cache/huggingface \
   -e HIGGS_CONTINUOUS_BATCHING=1 \
   nano-higgs:latest
+
+# data-parallel: one full model replica per GPU, load-balanced (3 GPUs here)
+docker run --gpus all -p 8000:8000 \
+  -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+  -e HIGGS_NUM_GPUS=3 \
+  -e HIGGS_CONTINUOUS_BATCHING=1 \
+  nano-higgs:latest
 ```
+
+### Multi-GPU (data-parallel replicas + load balancing)
+
+`HIGGS_NUM_GPUS=N` (see `nano_higgs/server/multi_gpu.py`) spawns N independent
+single-GPU worker processes -- each an unmodified `server.app` instance pinned
+to one GPU via `CUDA_VISIBLE_DEVICES`, on its own internal port -- and fronts
+them with a least-outstanding-requests load balancer
+(`nano_higgs/server/router.py`) on the port you actually expose (8000 above).
+Each replica holds a full copy of the model; requests are routed to whichever
+replica currently has the fewest in-flight requests, and a replica that stops
+responding to `/health` is dropped from rotation automatically. This is data
+parallelism (3x throughput), not tensor parallelism (splitting one model
+across GPUs) -- the right tradeoff here since Higgs's 4B backbone already
+fits on a single GPU and the bottleneck this project targets is request
+throughput/TTFT, not single-request compute (see "Why this exists" above).
+
+Relevant env vars:
+- `HIGGS_NUM_GPUS` (default `1`): number of replicas/GPUs. `1` is a no-op --
+  behaves exactly like the single-GPU server.
+- `HIGGS_GPU_IDS` (default `0,1,...,HIGGS_NUM_GPUS-1`): comma-separated GPU
+  indices, one per replica, e.g. `HIGGS_GPU_IDS=0,1,2`.
+- `HIGGS_WORKER_BASE_PORT` (default `8100`): first internal port; replica *i*
+  listens on `base_port + i`. Internal only -- not exposed outside the
+  container, only the router's port (`HIGGS_PORT`/`-p`) needs publishing.
+- `HIGGS_WORKER_READY_TIMEOUT_S` (default `1800`): how long to wait for every
+  replica's model load + CUDA-graph warmup before failing startup.
+
+`--gpus all` (or an explicit `--gpus '"device=0,1,2"'`) must expose all N
+physical GPUs to the container, or replicas past GPU 0 will fail to start.
 
 Model weights are **not** baked into the image -- mount an HF cache (weights
 download on first start) or point `HIGGS_MODEL_PATH` at a local snapshot dir

@@ -19,7 +19,7 @@ TEXTS = {
     200: "नमस्ते जी, thank you so much for calling our customer support line today, मुझे आपकी सहायता करने में बहुत ज़्यादा खुशी होगी, could you please share your order number with me right now अभी?",
 }
 
-CONCURRENCIES = [1, 2, 4, 8, 16, 32, 64, 128]
+CONCURRENCIES = [8, 16, 32, 64, 128]
 
 
 def num_requests_for(c: int) -> int:
@@ -31,7 +31,7 @@ def main() -> None:
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--max-new-tokens", type=int, default=300)
     ap.add_argument("--warmup", type=int, default=3)
-    ap.add_argument("--out-csv", default="/home/key/Amartya/nano-higgs/benchx/phase4_full_sweep_rtx_6000_pro.csv")
+    ap.add_argument("--out-csv", default="/home/ubuntu/Amartya/phase4_full_sweep_rtx_6000_pro.csv")
     args = ap.parse_args()
 
     rows = []
@@ -41,7 +41,7 @@ def main() -> None:
             text = TEXTS[length]
             per_csv = f"/tmp/_sweep_{length}_{c}.csv"
             cmd = [
-                sys.executable, "/home/key/Amartya/nano-higgs/bench/benchmark.py",
+                sys.executable, "/home/ubuntu/Amartya/nano-higgs/bench/benchmark.py",
                 "--url", args.url, "--text", text,
                 "--concurrency", str(c),
                 "--num-requests", str(nr),

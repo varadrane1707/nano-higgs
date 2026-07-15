@@ -45,6 +45,11 @@ from pydantic import BaseModel
 from nano_higgs.config import HiggsConfig
 from nano_higgs.engine.continuous_engine import AdmissionRequest, ContinuousEngine
 from nano_higgs.models.higgs.runner import HiggsRunner
+from nano_higgs.server.metrics import (
+    PrometheusMetricsMiddleware,
+    build_metrics_response,
+    build_server_metrics_registry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +66,18 @@ class _PendingRequest:
 
 
 class SpeechRequest(BaseModel):
+    # Standard OpenAI /v1/audio/speech fields (client libraries -- e.g.
+    # LiveKit's `openai.TTS` plugin against a self-hosted/OpenAI-compatible
+    # endpoint -- always send `model`/`voice`; both accepted here for
+    # request-shape compatibility. This server has exactly one model per
+    # deployment and no voice selection, so both are accepted but unused.
+    model: str | None = None
+    voice: str = "default"
     input: str
-    stream: bool = True
     response_format: str = "pcm"
+    speed: float = 1.0  # accepted for schema compatibility; not applied
+
+    stream: bool = True
     max_new_tokens: int = 800
     temperature: float = 0.8
     top_k: int | None = 50
@@ -194,9 +208,27 @@ def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> 
     logger.info("BatchWorker warmup complete, serving traffic")
     app = FastAPI()
 
+    app.state.server_metrics = build_server_metrics_registry(
+        health_provider=lambda: {"status": "healthy"},
+        model_name_provider=lambda: cfg.model_path,
+    )
+    app.state.server_metrics.bind_app(app)
+    app.add_middleware(PrometheusMetricsMiddleware, metrics=app.state.server_metrics)
+
     @app.get("/health")
     def health():
         return {"status": "healthy"}
+
+    @app.get("/metrics")
+    def metrics():
+        return build_metrics_response(app.state.server_metrics.registry)
+
+    @app.get("/v1/models")
+    def list_models():
+        return {
+            "object": "list",
+            "data": [{"id": cfg.model_path, "object": "model", "owned_by": "nano-higgs"}],
+        }
 
     @app.post("/v1/audio/speech")
     def speech(req: SpeechRequest):
@@ -240,9 +272,27 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
     engine.ready_event.wait()
     app = FastAPI()
 
+    app.state.server_metrics = build_server_metrics_registry(
+        health_provider=lambda: {"status": "healthy"},
+        model_name_provider=lambda: cfg.model_path,
+    )
+    app.state.server_metrics.bind_app(app)
+    app.add_middleware(PrometheusMetricsMiddleware, metrics=app.state.server_metrics)
+
     @app.get("/health")
     def health():
         return {"status": "healthy"}
+
+    @app.get("/metrics")
+    def metrics():
+        return build_metrics_response(app.state.server_metrics.registry)
+
+    @app.get("/v1/models")
+    def list_models():
+        return {
+            "object": "list",
+            "data": [{"id": cfg.model_path, "object": "model", "owned_by": "nano-higgs"}],
+        }
 
     @app.post("/v1/audio/speech")
     def speech(req: SpeechRequest):

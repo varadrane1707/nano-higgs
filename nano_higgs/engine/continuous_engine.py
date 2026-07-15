@@ -118,7 +118,9 @@ class ContinuousEngine:
             head_dim=self.cfg.head_dim, page_size=page_size, max_num_pages=max_num_pages,
             device=self.dev, dtype=self.dt,
         )
-        self.workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=self.dev)
+        # 256MiB (up from the original 128MiB) for headroom on the (1,2,3,4,6,8)
+        # burst_sizes x (32,48,64,96,128) buckets set.
+        self.workspace = torch.zeros(256 * 1024 * 1024, dtype=torch.uint8, device=self.dev)
         self.wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self.workspace, "NHD")
         self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
 
@@ -277,6 +279,20 @@ class ContinuousEngine:
                 new_slots = self._admit_new()
                 if new_slots:
                     self._admit_and_prefill(new_slots)
+
+                # Second, non-blocking check: `_admit_and_prefill` above can
+                # take tens of ms under a large burst. A request arriving
+                # DURING that window would otherwise sit unnoticed until the
+                # NEXT full loop iteration -- after the upcoming decode tick
+                # too -- inflating its admission-queueing delay by a full
+                # tick on top of what it already waited (measured ~38.5ms of
+                # a ~266ms TTFT via bench/latency_breakdown.py). Catching it
+                # here means it waits out at most the prefill already in
+                # flight, not prefill+tick.
+                more_new_slots = self._admit_new()
+                if more_new_slots:
+                    self._admit_and_prefill(more_new_slots)
+                    new_slots = new_slots + more_new_slots
 
                 decode_slots = [
                     i for i, s in enumerate(self.slots)
@@ -491,8 +507,14 @@ class ContinuousEngine:
         done = pool.generation_done[active_t]
         last = pool.last_codes[active_t]
         temp_t = pool.temperature[active_t]
-        top_p_vals = pool.top_p[active_t]
-        top_p_t = None if bool((top_p_vals >= 1.0).all()) else top_p_vals
+        # cfg.enable_top_p is a static, host-side flag (set once at startup,
+        # not per-request) -- checking it costs nothing. The previous
+        # `bool((top_p_vals >= 1.0).all())` forced a device->host sync on
+        # EVERY tick just to ask "is anyone using top_p right now", measured
+        # as one of several avoidable syncs dominating decode-tick wall time
+        # (bench/profile_burst_admission.py: ~11ms of ~19ms/tick was
+        # cudaStreamSynchronize, not compute).
+        top_p_t = pool.top_p[active_t] if self.cfg.enable_top_p else None
         top_k_t = pool.top_k[active_t]
 
         frame, new_delay, new_eoc, new_done, new_last = batched_step_direct(

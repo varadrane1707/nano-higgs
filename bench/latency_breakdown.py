@@ -64,18 +64,18 @@ def main() -> None:
 
     engine._assign = traced_assign
 
-    # Wrap _prefill_one_graphed / _tick to log whenever the tracked slot is
+    # Wrap _prefill_burst_graphed / _tick to log whenever the tracked slot is
     # touched -- prefill-done and every decode tick after. NOTE: do NOT wrap
     # _apply_step -- both of these call `self._apply_step(...)` internally,
     # so replacing it on the instance would intercept (and need to forward)
     # that internal call too; simplest to leave it untouched and log only
     # from the two callers, which already know everything needed.
-    orig_prefill_one = engine._prefill_one_graphed
+    orig_prefill_one = engine._prefill_burst_graphed
     orig_tick = engine._tick
 
-    def traced_prefill_one(slot_idx, graph):
-        orig_prefill_one(slot_idx, graph)
-        if slot_idx == tracked_slot:
+    def traced_prefill_one(slot_indices, graph):
+        orig_prefill_one(slot_indices, graph)
+        if tracked_slot in slot_indices:
             log("prefill_done(graphed)")
 
     def traced_tick(decode_slots):
@@ -84,7 +84,7 @@ def main() -> None:
         if tracked_slot in decode_slots:
             log("prefill_done(eager)" if was_prefill else "tick")
 
-    engine._prefill_one_graphed = traced_prefill_one
+    engine._prefill_burst_graphed = traced_prefill_one
     engine._tick = traced_tick
 
     first_chunk_event = threading.Event()

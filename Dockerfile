@@ -15,13 +15,22 @@
 #
 # Build (context = nano-higgs/):
 #   docker build -t nano-higgs:latest .
-# Run (dense, non-continuous-batching server):
+# Run (dense, non-continuous-batching server, single GPU -- the default):
 #   docker run --gpus all -p 8000:8000 \
 #     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
 #     nano-higgs:latest
-# Run (true continuous batching + CUDA-graph decode):
+# Run (true continuous batching + CUDA-graph decode, single GPU):
 #   docker run --gpus all -p 8000:8000 \
 #     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+#     -e HIGGS_CONTINUOUS_BATCHING=1 \
+#     nano-higgs:latest
+# Run (data-parallel: one model replica per GPU, load-balanced -- see
+# server/multi_gpu.py + server/router.py). Requires --gpus all (or an
+# explicit device list) so all 3 physical GPUs are visible to the container;
+# HIGGS_GPU_IDS defaults to "0,1,...,HIGGS_NUM_GPUS-1" if unset:
+#   docker run --gpus all -p 8000:8000 \
+#     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+#     -e HIGGS_NUM_GPUS=3 \
 #     -e HIGGS_CONTINUOUS_BATCHING=1 \
 #     nano-higgs:latest
 
@@ -70,8 +79,9 @@ ENV PYTHONPATH=/app \
     TORCHINDUCTOR_CACHE_DIR=/root/.cache/torch/inductor \
     CUDA_VISIBLE_DEVICES=0 \
     HIGGS_MODEL_PATH=bosonai/higgs-audio-v3-tts-4b \
-    HIGGS_CONTINUOUS_BATCHING=0 \
-    HIGGS_MAX_NUM_SEQS=64
+    HIGGS_CONTINUOUS_BATCHING=1 \
+    HIGGS_MAX_NUM_SEQS=64 \
+    HIGGS_NUM_GPUS=3
 
 RUN mkdir -p \
         /root/.cache/huggingface \
@@ -86,4 +96,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1
 
-ENTRYPOINT ["python3", "-m", "nano_higgs.server.app"]
+ENTRYPOINT ["python3", "-m", "nano_higgs.server.multi_gpu"]

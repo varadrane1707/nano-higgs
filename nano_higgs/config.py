@@ -73,7 +73,9 @@ class HiggsConfig:
 
     # --- Server ---
     host: str = "0.0.0.0"
-    port: int = 8000
+    # Overridable so nano_higgs.server.multi_gpu can give each single-GPU
+    # worker process its own private port to listen on.
+    port: int = int(os.environ.get("HIGGS_PORT", "8000"))
     sample_rate: int = 24000
 
     device: str = "cuda"

@@ -74,7 +74,7 @@ AttentionInterface.register(_HIGGS_GQA_SDPA, _higgs_gqa_sdpa_attention_forward)
 
 from nano_higgs.config import HiggsConfig
 from nano_higgs.layers.fp8_linear import FP8Linear
-from nano_higgs.layers.fp8_triton_kernels import rmsnorm_fp8_quant
+from nano_higgs.layers.fp8_triton_kernels import add_rmsnorm_fp8_quant, rmsnorm_fp8_quant, silu_and_mul
 from nano_higgs.models.higgs.delay_pattern import resolve_checkpoint, truncate_rope_to_bf16
 from nano_higgs.models.higgs.fused_codebook import (
     HiggsFusedMultiTextEmbedding,
@@ -383,19 +383,24 @@ class HiggsModel(nn.Module):
             attn_out = prefill_wrapper.run(q, kv_cache)  # [nnz, H, D]
             attn_out = attn_out.reshape(nnz, -1)
             attn_out = attn.o_proj(attn_out)  # FP8Linear.forward() quantizes its own input if converted
-            h = residual + attn_out
 
-            residual = h
             mlp = layer.mlp
             if isinstance(mlp.gate_proj, FP8Linear):
-                hn2_fp8, hn2_scale = rmsnorm_fp8_quant(
-                    h, layer.post_attention_layernorm.weight,
+                # Fuses `h = residual + attn_out` with post_attention_layernorm's
+                # RMSNorm+FP8-quant into ONE kernel launch (was 2: a separate
+                # elementwise add, then rmsnorm_fp8_quant) -- same
+                # fuse-what-already-runs-back-to-back idea as rmsnorm_fp8_quant.
+                h, hn2_fp8, hn2_scale = add_rmsnorm_fp8_quant(
+                    residual, attn_out, layer.post_attention_layernorm.weight,
                     layer.post_attention_layernorm.variance_epsilon,
                 )
+                residual = h
                 gate = mlp.gate_proj.forward_prequantized(hn2_fp8, hn2_scale)
                 up = mlp.up_proj.forward_prequantized(hn2_fp8, hn2_scale)
-                h2 = mlp.down_proj(mlp.act_fn(gate) * up)  # down_proj quantizes its own input if converted
+                h2 = mlp.down_proj(silu_and_mul(gate, up))  # fused silu(gate)*up, was 2 kernels
             else:
+                h = residual + attn_out
+                residual = h
                 h2 = mlp(layer.post_attention_layernorm(h))
             h = residual + h2
 
