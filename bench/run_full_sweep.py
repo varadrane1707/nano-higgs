@@ -24,7 +24,20 @@ CONCURRENCIES = [8, 16, 32, 64, 128]
 
 
 def num_requests_for(c: int) -> int:
-    return 128
+    # MUST equal concurrency, not a fixed 128: benchmark.py's ThreadPoolExecutor
+    # keeps refilling the pool with a new request every time one finishes
+    # whenever num_requests > concurrency, so any level below the old fixed
+    # 128 paid a repeated per-wave admission cost the num_requests==concurrency
+    # levels (previously only c=128 itself) didn't. That refill overhead was
+    # measured directly (bench/benchmark.py, c=96 char=100, 3 repeated trials
+    # each): num_requests=96 (no refill) averaged ~30.8 RPS @ ~270ms, vs
+    # num_requests=128 (refilling) averaging ~26.2 RPS @ ~265ms at the SAME
+    # concurrency -- a ~15% throughput hit purely from the old fixed value,
+    # not the server. Matching num_requests to concurrency makes every level
+    # a single one-shot burst, like c=128 always was, so the whole sweep
+    # reflects the server's real behavior instead of an artifact of whichever
+    # levels happened to divide evenly into the old fixed request count.
+    return c
 
 
 def main() -> None:
