@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import subprocess
 import sys
 
@@ -40,6 +41,16 @@ def main() -> None:
         for length in sorted(TEXTS.keys()):
             text = TEXTS[length]
             per_csv = f"/tmp/_sweep_{length}_{c}.csv"
+            # benchmark.py APPENDS to --out-csv (see append_summary_csv) --
+            # this path is reused across every run of this script, so
+            # without removing it first, a "fresh" sweep silently re-reads
+            # every row ever written here across ALL past runs (different
+            # days, different code versions) and merges them all into the
+            # combined output, alongside the current run's row. Caused
+            # exactly the "mixed good/bad numbers for the same
+            # concurrency" confusion this comment is here to prevent.
+            if os.path.exists(per_csv):
+                os.remove(per_csv)
             cmd = [
                 sys.executable, "/home/ubuntu/Amartya/nano-higgs/bench/benchmark.py",
                 "--url", args.url, "--text", text,
