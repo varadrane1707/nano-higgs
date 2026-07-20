@@ -20,7 +20,7 @@ TEXTS = {
     200: "नमस्ते जी, thank you so much for calling our customer support line today, मुझे आपकी सहायता करने में बहुत ज़्यादा खुशी होगी, could you please share your order number with me right now अभी?",
 }
 
-CONCURRENCIES = [8, 16, 32, 64, 128]
+CONCURRENCIES = [1, 2, 4, 8, 16, 32, 64, 128]
 
 
 def num_requests_for(c: int) -> int:
