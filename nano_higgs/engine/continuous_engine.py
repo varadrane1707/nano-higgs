@@ -40,6 +40,7 @@ from nano_higgs.layers.paged_attention import (
 from nano_higgs.models.higgs import sampler as S
 from nano_higgs.models.higgs.runner import HiggsRunner
 from nano_higgs.models.higgs.sampler import K_MAX, HiggsBatchedSamplerState, batched_step_direct
+from nano_higgs.models.higgs.text_tokenizer import AUDIO_PLACEHOLDER_ID
 from nano_higgs.models.higgs.vocoder import StreamingVocoder
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,13 @@ class AdmissionRequest:
     top_p: float | None = None
     seed: int | None = None
     on_chunk: Callable[[torch.Tensor, bool], None] | None = None
+    # Voice cloning: pre-computed delay-encoded codec codes `[T, N]` for the
+    # reference clip, plus its transcript. Both come from a registered voice
+    # profile (nano_higgs.voices), so admission does NO audio decoding and no
+    # codec-encoder pass -- the expensive part happened at registration time.
+    # None on both => zero-shot, i.e. byte-identical to the pre-voice path.
+    ref_codes_delayed: torch.Tensor | None = None
+    ref_text: str | None = None
 
 
 @dataclass
@@ -68,6 +76,7 @@ class _Slot:
     max_new_tokens: int = 800
     on_chunk: Callable[[torch.Tensor, bool], None] | None = None
     steps_done: int = 0
+    ref_codes_delayed: torch.Tensor | None = None
 
 
 class ContinuousEngine:
@@ -330,7 +339,15 @@ class ContinuousEngine:
         slot.page_table = PageTable(self.page_size)
         slot.active = True
         slot.request_id = req.request_id
-        slot.prompt_ids = self.runner.tok.build_prompt(req.text)
+        # A voice-cloned request's prompt carries `num_ref_tokens` placeholder
+        # positions for the reference audio, so it is LONGER than the zero-shot
+        # prompt for the same text -- prefill cost and KV footprint grow with the
+        # reference clip's length, not just the input text.
+        slot.ref_codes_delayed = req.ref_codes_delayed
+        n_ref = 0 if req.ref_codes_delayed is None else int(req.ref_codes_delayed.shape[0])
+        slot.prompt_ids = self.runner.tok.build_prompt(
+            req.text, num_ref_tokens=n_ref, reference_text=req.ref_text
+        )
         slot.prompt_len = len(slot.prompt_ids)
         slot.needs_prefill = True
         slot.max_new_tokens = req.max_new_tokens
@@ -355,8 +372,42 @@ class ContinuousEngine:
         slot.active = False
         slot.request_id = None
         slot.on_chunk = None
+        # Drop the reference-codes handle or a finished slot keeps the voice's
+        # tensor alive until the slot is reused.
+        slot.ref_codes_delayed = None
         self.free_slots.append(slot_idx)
         self.vocoder.clear(slot_idx)
+
+    @torch.no_grad()
+    def _embed_prompt(self, slot: _Slot) -> torch.Tensor:
+        """Prompt ids -> embeddings ``[T, D]``, applying the reference overlay.
+
+        `build_prompt(num_ref_tokens=k)` leaves `k` AUDIO_PLACEHOLDER_ID (-100)
+        positions after `<|ref_audio|>`. -100 is not a valid embedding row, so
+        the ids MUST be clamped before `embed_text` (raw ids would index out of
+        bounds), and those rows are then overwritten with the reference clip's
+        own delay-encoded codec embeddings. The model conditions on the voice
+        through those positions during prefill and generates normally after.
+
+        Same overlay as `HiggsRunner._build_reference_embeds` (the single-request
+        path); this is the batched/paged equivalent. Zero-shot slots take the
+        untouched `embed_text` path, so they are unaffected.
+        """
+        ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=self.dev)
+        ref = slot.ref_codes_delayed
+        if ref is None:
+            return self.model.embed_text(ids).squeeze(0)
+        mask = ids[0] == AUDIO_PLACEHOLDER_ID
+        n_placeholders = int(mask.sum().item())
+        if n_placeholders != int(ref.shape[0]):
+            # Would silently corrupt conditioning; fail the request instead.
+            raise RuntimeError(
+                f"reference overlay mismatch: prompt has {n_placeholders} placeholder(s) "
+                f"but ref_codes_delayed has {int(ref.shape[0])} row(s)"
+            )
+        emb = self.model.embed_text(ids.clamp(min=0)).squeeze(0)
+        emb[mask] = self.model.embed_codes(ref.to(self.dev)).to(emb.dtype)
+        return emb
 
     def _pick_prefill_graph(self, burst_size: int, max_prompt_len: int) -> PrefillCudaGraph | None:
         best: PrefillCudaGraph | None = None
@@ -391,8 +442,7 @@ class ContinuousEngine:
             slot = self.slots[slot_idx]
             real_len = slot.prompt_len
             real_lens.append(real_len)
-            ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=self.dev)
-            emb = self.model.embed_text(ids).squeeze(0).to(self.dt)  # [real_len, D]
+            emb = self._embed_prompt(slot).to(self.dt)  # [real_len, D]
             embeds_padded[i * L : i * L + real_len] = emb
 
             # Pages for the FULL bucket (`L` tokens, not just `real_len`) --
@@ -463,8 +513,7 @@ class ContinuousEngine:
         for i, slot_idx in enumerate(decode_slots):
             slot = self.slots[slot_idx]
             if slot.needs_prefill:
-                ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=self.dev)
-                emb = self.model.embed_text(ids).squeeze(0)  # [T0, D]
+                emb = self._embed_prompt(slot)  # [T0, D]
                 n_new = emb.shape[0]
                 slot.needs_prefill = False
             else:

@@ -61,8 +61,10 @@ nano_higgs/
     runner.py                # decode-step embed overlay, sample, delay SM      [TODO]
     engine.py                # add_request / preprocess / postprocess           [TODO]
     vocoder.py               # streaming codec on a dedicated stream            [TODO]
+  voices.py                  # .safetensors voice profiles (save/load/cache)    (DONE)
   server/
     app.py                   # OpenAI /v1/audio/speech (SSE, pcm)               [TODO]
+    voice_routes.py          # /v1/audio/voices register/list/get/delete        (DONE)
 bench/
     openloop.py              # Poisson-arrival RPS/TTFT bench (copy from ../scratch_prof)
 ```
@@ -133,6 +135,73 @@ physical GPUs to the container, or replicas past GPU 0 will fail to start.
 Model weights are **not** baked into the image -- mount an HF cache (weights
 download on first start) or point `HIGGS_MODEL_PATH` at a local snapshot dir
 mounted into the container.
+
+### Voices (persistent voice cloning)
+
+Register a reference clip once; reference it by name afterwards. Profiles are
+persisted as `.safetensors` under `SPEAKER_SAMPLES_DIR` (see
+`nano_higgs/voices.py`, `nano_higgs/server/voice_routes.py`).
+
+```
+curl -X POST http://localhost:8000/v1/audio/voices \
+  -F "name=amartya_voice" \
+  -F "consent=voice-owner-consent" \
+  -F "ref_text=The exact transcript spoken in the reference recording." \
+  -F "speaker_description=Natural male Indian voice" \
+  -F "audio_sample=@reference.wav;type=audio/wav"
+
+curl -X POST http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"...","voice":"amartya_voice","response_format":"pcm"}' --output out.pcm
+
+curl http://localhost:8000/v1/audio/voices              # list
+curl http://localhost:8000/v1/audio/voices/amartya_voice # inspect metadata
+curl -X DELETE http://localhost:8000/v1/audio/voices/amartya_voice
+```
+
+Each profile stores the delay-encoded codec codes **and** the 24 kHz reference
+waveform:
+
+```
+ref_codes_delayed : [T, num_codebooks] int32
+waveform          : [L] float32, 24 kHz mono
+metadata          : ref_text, consent, duration_s, num_ref_tokens,
+                    codec_fingerprint, speaker_description, created_at, ...
+```
+
+Persisting the *derived codes* -- not just the sample -- is deliberate: nothing
+model-specific is recomputed at serve time, so there is no "first request after
+a restart is slow" cliff and no warmup request to remember (measured: first
+cloned request after a fresh restart 0.917s vs 0.934s for the third). The
+waveform is kept so that if `codec_fingerprint` stops matching (checkpoint or
+codebook count changed) the codes can be re-derived instead of silently
+conditioning on codes that mean something else.
+
+Constraints: 1-30s reference, ≤10 MiB, WAV/FLAC/OGG/MP3 natively and anything
+else via the image's `ffmpeg`. Names are whitelisted (`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+because a voice name becomes a filename. `SPEAKER_MAX_UPLOADED` (default 1000)
+caps the store.
+
+Multi-replica: registration is handled by whichever replica the router picks;
+that replica runs the codec encoder and writes the profile to the shared
+directory, and siblings pick it up lazily on first use (`VoiceRegistry`
+revalidates on file existence + mtime). No broadcast, so re-registering and
+deleting propagate, and a replica that was down converges for free.
+
+⚠️ **Throughput cost.** The reference occupies `num_ref_tokens` prompt
+positions, so a cloned request prefills more than a zero-shot one. Measured on
+4 x H100 (FP8, 100-char sentence, 3.4s / 92-token reference), TTFT p95:
+
+| RPS | zero-shot | cloned |
+|-----|-----------|--------|
+| 24  | 147ms     | 188ms  |
+| 36  | 179ms     | 250ms  |
+| 48  | 215ms     | 376ms  |
+
+Cloned voices hold p95 <200ms only to ~24 RPS, roughly half the zero-shot
+capacity, and longer references cost more. Cloning is only wired into the
+continuous-batching engine; the dense path (`HIGGS_CONTINUOUS_BATCHING=0`)
+returns 501 for a non-default `voice` rather than synthesising in the wrong one.
 
 **RTX PRO 6000 (Blackwell, sm_120) caveat**: this image was built and every
 number in this repo's benchmarks was measured on an **H100 (sm_90)** -- the

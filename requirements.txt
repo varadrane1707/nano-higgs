@@ -15,6 +15,11 @@ flashinfer-cubin==0.6.11.post1
 fastapi==0.137.0
 uvicorn[standard]==0.49.0
 pydantic==2.13.4
+# Required, not optional: FastAPI raises at IMPORT time for any endpoint
+# declaring Form()/File(), so POST /v1/audio/voices (voice registration, which
+# is a multipart upload) makes the whole server fail to start without this --
+# not merely reject uploads.
+python-multipart==0.0.32
 httpx==0.28.1
 prometheus-client==0.21.1
 soundfile==0.13.1

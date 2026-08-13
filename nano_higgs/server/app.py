@@ -38,13 +38,15 @@ from typing import Any
 
 import torch
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from nano_higgs import voices
 from nano_higgs.config import HiggsConfig
 from nano_higgs.engine.continuous_engine import AdmissionRequest, ContinuousEngine
 from nano_higgs.models.higgs.runner import HiggsRunner
+from nano_higgs.server.voice_routes import add_voice_routes, resolve_voice
 from nano_higgs.server.metrics import (
     PrometheusMetricsMiddleware,
     build_metrics_response,
@@ -68,11 +70,16 @@ class _PendingRequest:
 class SpeechRequest(BaseModel):
     # Standard OpenAI /v1/audio/speech fields (client libraries -- e.g.
     # LiveKit's `openai.TTS` plugin against a self-hosted/OpenAI-compatible
-    # endpoint -- always send `model`/`voice`; both accepted here for
-    # request-shape compatibility. This server has exactly one model per
-    # deployment and no voice selection, so both are accepted but unused.
+    # endpoint -- always send `model`/`voice`). `model` is accepted but unused:
+    # one model per deployment. `voice` IS used -- it names a profile registered
+    # via POST /v1/audio/voices. "default"/"none"/"" mean zero-shot, which keeps
+    # the pre-voice request shape working unchanged (LiveKit sends "alloy" style
+    # names, so an unknown voice is a 404 rather than a silent fallback).
     model: str | None = None
     voice: str = "default"
+    # Optional per-request override of the profile's stored transcript. Normally
+    # unnecessary -- the registered `ref_text` is used automatically.
+    ref_text: str | None = None
     input: str
     response_format: str = "pcm"
     speed: float = 1.0  # accepted for schema compatibility; not applied
@@ -230,8 +237,23 @@ def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> 
             "data": [{"id": cfg.model_path, "object": "model", "owned_by": "nano-higgs"}],
         }
 
+    # Registration only needs the codec, so it works here too -- but this dense
+    # path synthesises via `generate_delayed_batch`, which has no reference
+    # conditioning. Voices can be managed, not used.
+    app.state.voice_registry = voices.VoiceRegistry()
+    add_voice_routes(app, runner, app.state.voice_registry, cloning_supported=False)
+
     @app.post("/v1/audio/speech")
     def speech(req: SpeechRequest):
+        if req.voice and req.voice not in ("default", "none"):
+            # Refuse rather than silently synthesise in the wrong voice.
+            raise HTTPException(
+                status_code=501,
+                detail=(
+                    f"voice {req.voice!r} cannot be used on the dense batching path; "
+                    "start the server with HIGGS_CONTINUOUS_BATCHING=1 for voice cloning"
+                ),
+            )
         out_q: "queue.Queue[bytes | object]" = queue.Queue()
         pending = _PendingRequest(
             request_id=os.urandom(8).hex(),
@@ -294,8 +316,18 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
             "data": [{"id": cfg.model_path, "object": "model", "owned_by": "nano-higgs"}],
         }
 
+    app.state.voice_registry = voices.VoiceRegistry()
+    add_voice_routes(app, runner, app.state.voice_registry, cloning_supported=True)
+
     @app.post("/v1/audio/speech")
     def speech(req: SpeechRequest):
+        # Voice lookup is a dict hit (or one mmap'd safetensors read on a cold
+        # replica) -- no audio decode, no codec pass. See voice_routes.
+        try:
+            prof = resolve_voice(runner, app.state.voice_registry, req.voice)
+        except voices.VoiceError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+
         out_q: "queue.Queue[bytes | object]" = queue.Queue()
 
         def on_chunk(wav: torch.Tensor, is_final: bool) -> None:
@@ -308,6 +340,8 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
             request_id=os.urandom(8).hex(), text=req.input,
             max_new_tokens=req.max_new_tokens, temperature=req.temperature,
             top_k=req.top_k, top_p=req.top_p, seed=req.seed, on_chunk=on_chunk,
+            ref_codes_delayed=None if prof is None else prof.ref_codes_delayed,
+            ref_text=None if prof is None else (req.ref_text or prof.ref_text or None),
         ))
 
         def stream():

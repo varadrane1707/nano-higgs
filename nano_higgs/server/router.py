@@ -16,7 +16,7 @@ import logging
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from nano_higgs.server.metrics import (
@@ -165,19 +165,98 @@ def build_router_app(replica_urls: list[str], *, model_name: str = "nano-higgs")
         client: httpx.AsyncClient = request.app.state.client
         await pool.inc(replica)
 
+        # The upstream status must be inspected BEFORE handing back a
+        # StreamingResponse. Building the StreamingResponse first (the previous
+        # shape here) hard-codes 200, so every replica-side failure -- a 422 from
+        # request validation, a 404 for an unknown `voice`, a 500 -- reached the
+        # client as "200 OK" with a JSON error object sitting in what the client
+        # is treating as a PCM stream. Anything decoding the body as audio would
+        # render that as noise instead of raising.
+        #
+        # This costs no TTFT: the worker's StreamingResponse flushes headers
+        # before the first codec chunk, so the status is already available and
+        # `send(stream=True)` returns without waiting on audio.
+        upstream = client.build_request(
+            "POST", f"{replica}/v1/audio/speech",
+            content=body, headers={"content-type": "application/json"},
+        )
+        try:
+            resp = await client.send(upstream, stream=True)
+        except Exception:
+            await pool.dec(replica)
+            raise
+
+        if resp.status_code >= 400:
+            try:
+                content = await resp.aread()
+            finally:
+                await resp.aclose()
+                await pool.dec(replica)
+            return Response(
+                content=content, status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+
         async def gen():
             try:
-                async with client.stream(
-                    "POST",
-                    f"{replica}/v1/audio/speech",
-                    content=body,
-                    headers={"content-type": "application/json"},
-                ) as resp:
-                    async for chunk in resp.aiter_bytes():
-                        yield chunk
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
             finally:
+                await resp.aclose()
                 await pool.dec(replica)
 
-        return StreamingResponse(gen(), media_type="application/octet-stream")
+        return StreamingResponse(
+            gen(), status_code=resp.status_code, media_type="application/octet-stream"
+        )
+
+    # ---------------------------------------------------------------- voices
+    # Voice management goes to ONE replica, not all of them, and deliberately so.
+    # The replica that handles a registration runs the codec encoder and writes
+    # the .safetensors profile into the SHARED voices directory; sibling replicas
+    # then pick it up lazily on first use, because VoiceRegistry revalidates
+    # against the file's existence and mtime on every lookup
+    # (nano_higgs.voices.VoiceRegistry).
+    #
+    # That mtime/exists check is what makes a broadcast unnecessary AND keeps the
+    # replicas coherent for the cases a broadcast would exist to handle:
+    #   - re-registering a name  -> mtime changes -> siblings reload it
+    #   - deleting a voice       -> file is gone  -> siblings 404 it
+    # A replica that was down during a registration, or started afterwards, also
+    # converges for free -- there is no replay to miss.
+    async def _proxy_voices(request: Request, method: str, path: str):
+        replica = pool.pick()
+        if replica is None:
+            return JSONResponse({"error": "no healthy GPU replica available"}, status_code=503)
+        client: httpx.AsyncClient = request.app.state.client
+        body = await request.body()
+        # Forward content-type verbatim: registration is multipart/form-data and
+        # its boundary parameter lives in that header. Hop-by-hop and length
+        # headers are dropped -- httpx recomputes them for the outbound request.
+        headers = {
+            k: v for k, v in request.headers.items()
+            if k.lower() in ("content-type", "accept")
+        }
+        resp = await client.request(
+            method, f"{replica}{path}", content=body or None, headers=headers,
+            params=dict(request.query_params), timeout=300.0,
+        )
+        media = resp.headers.get("content-type", "application/json")
+        return Response(content=resp.content, status_code=resp.status_code, media_type=media)
+
+    @app.post("/v1/audio/voices")
+    async def register_voice(request: Request):
+        return await _proxy_voices(request, "POST", "/v1/audio/voices")
+
+    @app.get("/v1/audio/voices")
+    async def list_voices(request: Request):
+        return await _proxy_voices(request, "GET", "/v1/audio/voices")
+
+    @app.get("/v1/audio/voices/{name}")
+    async def get_voice(request: Request, name: str):
+        return await _proxy_voices(request, "GET", f"/v1/audio/voices/{name}")
+
+    @app.delete("/v1/audio/voices/{name}")
+    async def delete_voice(request: Request, name: str):
+        return await _proxy_voices(request, "DELETE", f"/v1/audio/voices/{name}")
 
     return app
