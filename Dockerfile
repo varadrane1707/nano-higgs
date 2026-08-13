@@ -33,6 +33,18 @@
 #     -e HIGGS_NUM_GPUS=3 \
 #     -e HIGGS_CONTINUOUS_BATCHING=1 \
 #     nano-higgs:latest
+# Run (as above but with PERSISTENT VOICES). Two things are easy to miss:
+# HIGGS_NUM_GPUS defaults to 1, so multi-GPU serving is explicit opt-in and a
+# 4-GPU host uses ONE GPU unless it is overridden; and without the voices volume
+# every profile registered via POST /v1/audio/voices is lost when the container
+# exits:
+#   docker run --gpus all -p 8000:8000 \
+#     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
+#     -v /host/higgs-voices:/models/higgs-voices \
+#     -e HIGGS_NUM_GPUS=4 -e HIGGS_GPU_IDS=0,1,2,3 \
+#     -e CUDA_VISIBLE_DEVICES=0,1,2,3 \
+#     -e HIGGS_CONTINUOUS_BATCHING=1 \
+#     nano-higgs:latest
 
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS base
 
@@ -81,11 +93,27 @@ ENV PYTHONPATH=/app \
     HIGGS_MODEL_PATH=bosonai/higgs-audio-v3-tts-4b \
     HIGGS_CONTINUOUS_BATCHING=1 \
     HIGGS_MAX_NUM_SEQS=64 \
-    HIGGS_NUM_GPUS=3
+    HIGGS_NUM_GPUS=1 \
+    HIGGS_USE_FP8=1 \
+    SPEAKER_SAMPLES_DIR=/models/higgs-voices \
+    SPEAKER_MAX_UPLOADED=1000
 
+# HIGGS_USE_FP8=1: W8A8 (e4m3) on the 7 per-layer projections. config.py keeps
+# this opt-in pending an accuracy check; it is enabled here because that check
+# passed on bosonai/higgs-audio-v3-tts-4b (bench/test_fp8_backbone_cosine.py:
+# min cosine 0.999987, 0/32 argmax mismatches over 50-200 char inputs) and it is
+# what makes the TTFT SLA reachable -- measured on 4 x H100 data-parallel at
+# ~48 req/s on a 100-char sentence, TTFT p95 was 267 ms in bf16 vs 203 ms with
+# FP8. That cosine check is logit-level, NOT an end-to-end audio eval: run a
+# listening/MOS pass before production, or set HIGGS_USE_FP8=0 for bf16.
+#
+# SPEAKER_SAMPLES_DIR: where registered voice profiles are persisted as
+# .safetensors (nano_higgs/voices.py). MOUNT A VOLUME HERE -- otherwise voices
+# registered via POST /v1/audio/voices die with the container.
 RUN mkdir -p \
         /root/.cache/huggingface \
-        /root/.cache/torch/inductor
+        /root/.cache/torch/inductor \
+        /models/higgs-voices
 
 # Fail the Docker build immediately if Python.h is still unavailable.
 RUN test -f /usr/include/python3.12/Python.h \
