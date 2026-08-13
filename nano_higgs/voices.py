@@ -30,14 +30,15 @@ Layout on disk (``SPEAKER_SAMPLES_DIR``, default ``~/.cache/nano-higgs/speakers`
 
     <dir>/<name>.safetensors
 
-Multi-replica note: ``nano_higgs.server.multi_gpu`` runs one worker process per
-GPU, each with its own memory. Registration happens on whichever replica the
-router picked, so the other replicas have never heard of the new voice. Rather
-than broadcasting, ``VoiceRegistry`` lazily loads on cache miss and revalidates
-on mtime -- so a sibling replica (or a fresh replica, or the same replica after
-a restart) picks the voice up from the shared directory on first use. That only
-works because the derived codes are IN the file; a waveform-only file would
-make every replica pay the encode.
+Multi-replica note: a data-parallel deployment runs one worker process per
+GPU (e.g. one pod per GPU in k8s), each with its own memory. Registration
+happens on whichever replica your load balancer sends the request to, so the
+other replicas have never heard of the new voice. Rather than broadcasting,
+``VoiceRegistry`` lazily loads on cache miss and revalidates on mtime -- so a
+sibling replica (or a fresh replica, or the same replica after a restart)
+picks the voice up from the shared directory on first use. That only works
+because the derived codes are IN the file; a waveform-only file would make
+every replica pay the encode.
 """
 
 from __future__ import annotations

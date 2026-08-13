@@ -24,27 +24,24 @@
 #     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
 #     -e HIGGS_CONTINUOUS_BATCHING=1 \
 #     nano-higgs:latest
-# Run (data-parallel: one model replica per GPU, load-balanced -- see
-# server/multi_gpu.py + server/router.py). Requires --gpus all (or an
-# explicit device list) so all 3 physical GPUs are visible to the container;
-# HIGGS_GPU_IDS defaults to "0,1,...,HIGGS_NUM_GPUS-1" if unset:
-#   docker run --gpus all -p 8000:8000 \
-#     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
-#     -e HIGGS_NUM_GPUS=3 \
-#     -e HIGGS_CONTINUOUS_BATCHING=1 \
-#     nano-higgs:latest
-# Run (as above but with PERSISTENT VOICES). Two things are easy to miss:
-# HIGGS_NUM_GPUS defaults to 1, so multi-GPU serving is explicit opt-in and a
-# 4-GPU host uses ONE GPU unless it is overridden; and without the voices volume
-# every profile registered via POST /v1/audio/voices is lost when the container
-# exits:
+# Run (as above but with PERSISTENT VOICES) -- without the voices volume,
+# every profile registered via POST /v1/audio/voices is lost when the
+# container exits:
 #   docker run --gpus all -p 8000:8000 \
 #     -v $HOME/.cache/huggingface:/root/.cache/huggingface \
 #     -v /host/higgs-voices:/models/higgs-voices \
-#     -e HIGGS_NUM_GPUS=4 -e HIGGS_GPU_IDS=0,1,2,3 \
-#     -e CUDA_VISIBLE_DEVICES=0,1,2,3 \
 #     -e HIGGS_CONTINUOUS_BATCHING=1 \
 #     nano-higgs:latest
+#
+# This image is single-GPU only: one full model replica per container,
+# pinned via CUDA_VISIBLE_DEVICES (defaults to GPU 0). For multi-GPU/
+# multi-replica serving, run one container per GPU (e.g. a k8s Deployment
+# with N replicas, one nvidia.com/gpu each -- or N `docker run`s each with a
+# distinct CUDA_VISIBLE_DEVICES) and load-balance across them at the cluster
+# level (a k8s Service/ingress, or your existing LB). If you're running
+# persistent voices across replicas, point SPEAKER_SAMPLES_DIR at the SAME
+# shared volume/mount on every replica -- registration on one replica is
+# picked up lazily by the others (see README "Voices").
 
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS base
 
@@ -93,7 +90,6 @@ ENV PYTHONPATH=/app \
     HIGGS_MODEL_PATH=bosonai/higgs-audio-v3-tts-4b \
     HIGGS_CONTINUOUS_BATCHING=1 \
     HIGGS_MAX_NUM_SEQS=64 \
-    HIGGS_NUM_GPUS=1 \
     HIGGS_USE_FP8=1 \
     SPEAKER_SAMPLES_DIR=/models/higgs-voices \
     SPEAKER_MAX_UPLOADED=1000
@@ -124,4 +120,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1
 
-ENTRYPOINT ["python3", "-m", "nano_higgs.server.multi_gpu"]
+ENTRYPOINT ["python3", "-m", "nano_higgs.server.app"]
