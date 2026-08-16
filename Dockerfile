@@ -41,7 +41,14 @@
 # level (a k8s Service/ingress, or your existing LB). If you're running
 # persistent voices across replicas, point SPEAKER_SAMPLES_DIR at the SAME
 # shared volume/mount on every replica -- registration on one replica is
-# picked up lazily by the others (see README "Voices").
+# picked up lazily by the others (see README "Voices"). If there is NO shared
+# volume across replicas (e.g. plain per-pod ephemeral disk), set
+# HIGGS_VOICES_S3_BUCKET instead -- voices then sync through S3 rather than
+# a shared filesystem; see nano_higgs/voices.py's module docstring.
+#
+# Under sustained overload, requests beyond HIGGS_MAX_QUEUE_DEPTH (default:
+# max_batch_size for the dense server, max_num_seqs for --continuous-batching)
+# are shed with a 429 rather than queued indefinitely.
 
 FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS base
 

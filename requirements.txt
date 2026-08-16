@@ -27,3 +27,7 @@ numpy==2.3.5
 safetensors==0.8.0
 huggingface_hub==1.19.0
 accelerate==1.14.0
+# Only imported (nano_higgs/voices.py) when HIGGS_VOICES_S3_BUCKET is set --
+# i.e. a data-parallel deployment with no shared filesystem across replicas,
+# using S3 as the cross-replica hop for registered voice profiles instead.
+boto3==1.42.89

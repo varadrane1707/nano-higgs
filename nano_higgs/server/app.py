@@ -44,7 +44,7 @@ from pydantic import BaseModel
 
 from nano_higgs import voices
 from nano_higgs.config import HiggsConfig
-from nano_higgs.engine.continuous_engine import AdmissionRequest, ContinuousEngine
+from nano_higgs.engine.continuous_engine import AdmissionRequest, ContinuousEngine, QueueFullError
 from nano_higgs.models.higgs.runner import HiggsRunner
 from nano_higgs.server.voice_routes import add_voice_routes, resolve_voice
 from nano_higgs.server.metrics import (
@@ -98,6 +98,7 @@ class BatchWorker:
         runner: HiggsRunner,
         *,
         max_batch_size: int = 128,
+        max_queue_depth: int | None = None,
         admission_window_s: float = 0.03,
         warm_sizes: list[int] | None = None,
         warm_text: str = "",
@@ -105,17 +106,26 @@ class BatchWorker:
     ) -> None:
         self.runner = runner
         self.max_batch_size = max_batch_size
+        # Requests waiting to join a batch, on top of whatever's already
+        # decoding. Defaults to one full batch's worth of queueing before new
+        # requests are shed with a 429 instead of piling up indefinitely.
+        self.max_queue_depth = max_queue_depth if max_queue_depth is not None else max_batch_size
         self.admission_window_s = admission_window_s
         self.warm_sizes = warm_sizes or []
         self.warm_text = warm_text
         self.warm_max_new_tokens = warm_max_new_tokens
-        self.admission_queue: "queue.Queue[_PendingRequest]" = queue.Queue()
+        self.admission_queue: "queue.Queue[_PendingRequest]" = queue.Queue(maxsize=self.max_queue_depth)
         self.ready_event = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def submit(self, req: _PendingRequest) -> None:
-        self.admission_queue.put(req)
+        try:
+            self.admission_queue.put_nowait(req)
+        except queue.Full as e:
+            raise QueueFullError(
+                f"admission queue is at capacity ({self.max_queue_depth}); retry after backoff"
+            ) from e
 
     def _drain_batch(self) -> list[_PendingRequest]:
         first = self.admission_queue.get()  # blocks for the first request
@@ -189,7 +199,9 @@ class BatchWorker:
                     r.output_queue.put(_DONE)
 
 
-def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> FastAPI:
+def create_app(
+    cfg: HiggsConfig | None = None, *, max_batch_size: int = 128, max_queue_depth: int | None = None,
+) -> FastAPI:
     cfg = cfg or HiggsConfig()
     runner = HiggsRunner(cfg)
     # torch.compile caches per (batch_size, max_cache_len) shape, and
@@ -207,7 +219,7 @@ def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> 
     warm_sizes = sorted({s for s in (1, 8, 16, 32, 64, 128) if s <= max_batch_size})
 
     worker = BatchWorker(
-        runner, max_batch_size=max_batch_size,
+        runner, max_batch_size=max_batch_size, max_queue_depth=max_queue_depth,
         warm_sizes=warm_sizes, warm_text=warm_text, warm_max_new_tokens=warm_max_new_tokens,
     )
     logger.info("waiting for BatchWorker warmup (sizes=%s)...", warm_sizes)
@@ -261,7 +273,10 @@ def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> 
             params=req.model_dump(),
             output_queue=out_q,
         )
-        worker.submit(pending)
+        try:
+            worker.submit(pending)
+        except QueueFullError as e:
+            raise HTTPException(status_code=429, detail=str(e), headers={"Retry-After": "1"}) from e
 
         def stream():
             while True:
@@ -275,7 +290,9 @@ def create_app(cfg: HiggsConfig | None = None, *, max_batch_size: int = 128) -> 
     return app
 
 
-def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int = 64) -> FastAPI:
+def create_app_continuous(
+    cfg: HiggsConfig | None = None, *, max_num_seqs: int = 64, max_queue_depth: int | None = None,
+) -> FastAPI:
     """True continuous batching, via `engine.ContinuousEngine`: new requests
     slot into an already-running batch instead of waiting for it to finish
     (see engine/continuous_engine.py + bench/test_continuous_engine.py, which
@@ -290,7 +307,7 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
     """
     cfg = cfg or HiggsConfig()
     runner = HiggsRunner(cfg)
-    engine = ContinuousEngine(runner, max_num_seqs=max_num_seqs)
+    engine = ContinuousEngine(runner, max_num_seqs=max_num_seqs, max_queue_depth=max_queue_depth)
     engine.ready_event.wait()
     app = FastAPI()
 
@@ -336,13 +353,16 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
             if is_final:
                 out_q.put(_DONE)
 
-        engine.submit(AdmissionRequest(
-            request_id=os.urandom(8).hex(), text=req.input,
-            max_new_tokens=req.max_new_tokens, temperature=req.temperature,
-            top_k=req.top_k, top_p=req.top_p, seed=req.seed, on_chunk=on_chunk,
-            ref_codes_delayed=None if prof is None else prof.ref_codes_delayed,
-            ref_text=None if prof is None else (req.ref_text or prof.ref_text or None),
-        ))
+        try:
+            engine.submit(AdmissionRequest(
+                request_id=os.urandom(8).hex(), text=req.input,
+                max_new_tokens=req.max_new_tokens, temperature=req.temperature,
+                top_k=req.top_k, top_p=req.top_p, seed=req.seed, on_chunk=on_chunk,
+                ref_codes_delayed=None if prof is None else prof.ref_codes_delayed,
+                ref_text=None if prof is None else (req.ref_text or prof.ref_text or None),
+            ))
+        except QueueFullError as e:
+            raise HTTPException(status_code=429, detail=str(e), headers={"Retry-After": "1"}) from e
 
         def stream():
             while True:
@@ -358,11 +378,13 @@ def create_app_continuous(cfg: HiggsConfig | None = None, *, max_num_seqs: int =
 
 def main() -> None:
     cfg = HiggsConfig()
+    raw_queue_depth = os.environ.get("HIGGS_MAX_QUEUE_DEPTH")
+    max_queue_depth = int(raw_queue_depth) if raw_queue_depth else None
     if os.environ.get("HIGGS_CONTINUOUS_BATCHING", "0") == "1":
         max_num_seqs = int(os.environ.get("HIGGS_MAX_NUM_SEQS", "64"))
-        app = create_app_continuous(cfg, max_num_seqs=max_num_seqs)
+        app = create_app_continuous(cfg, max_num_seqs=max_num_seqs, max_queue_depth=max_queue_depth)
     else:
-        app = create_app(cfg)
+        app = create_app(cfg, max_queue_depth=max_queue_depth)
     uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
 
 
