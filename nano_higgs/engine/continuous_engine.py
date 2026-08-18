@@ -46,6 +46,16 @@ from nano_higgs.models.higgs.vocoder import StreamingVocoder
 logger = logging.getLogger(__name__)
 
 
+class QueueFullError(RuntimeError):
+    """Raised by ``submit()`` when the admission queue is at capacity.
+
+    Callers (the HTTP layer) should turn this into a 429 rather than let the
+    caller block -- an unbounded queue just moves the overload from "reject
+    now" to "everyone's latency degrades together later", which is worse for
+    both the rejected and the already-admitted requests.
+    """
+
+
 @dataclass
 class AdmissionRequest:
     request_id: str
@@ -85,6 +95,7 @@ class ContinuousEngine:
         runner: HiggsRunner,
         *,
         max_num_seqs: int = 64,
+        max_queue_depth: int | None = None,
         page_size: int = 16,
         max_num_pages: int | None = None,
         initial_codec_chunk_frames: int = 1,
@@ -116,6 +127,11 @@ class ContinuousEngine:
         self.dev = runner.device
         self.dt = self.model._dtype
         self.max_num_seqs = max_num_seqs
+        # Requests waiting for a free slot, on top of the max_num_seqs already
+        # active -- not "total in-flight capacity". Defaults to max_num_seqs,
+        # i.e. at most one full house of admitted work may additionally queue
+        # before new requests are shed with a 429.
+        self.max_queue_depth = max_queue_depth if max_queue_depth is not None else max_num_seqs
         self.page_size = page_size
 
         # Headroom: max_num_seqs concurrent sequences, each up to ~1200 tokens
@@ -200,7 +216,7 @@ class ContinuousEngine:
                     "burst=%d bucket_len=%d", burst, bucket,
                 )
 
-        self.admission_queue: "queue.Queue[AdmissionRequest]" = queue.Queue()
+        self.admission_queue: "queue.Queue[AdmissionRequest]" = queue.Queue(maxsize=self.max_queue_depth)
         # Slots that have been flush()'ed (finishing) but whose tail chunk
         # hasn't resolved yet -- excluded from decode ticks; the NEXT poll()
         # result for one of these IS its final chunk (vocoder.stream executes
@@ -265,7 +281,12 @@ class ContinuousEngine:
         logger.info("ContinuousEngine: real-execution warmup done for batch sizes %s", batch_sizes)
 
     def submit(self, req: AdmissionRequest) -> None:
-        self.admission_queue.put(req)
+        try:
+            self.admission_queue.put_nowait(req)
+        except queue.Full as e:
+            raise QueueFullError(
+                f"admission queue is at capacity ({self.max_queue_depth}); retry after backoff"
+            ) from e
 
     # -- worker thread --------------------------------------------------
 

@@ -32,9 +32,29 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 import requests
+from requests.adapters import HTTPAdapter
 
 
 DEFAULT_CONCURRENCIES = (1, 2, 4, 8, 16, 32)
+
+
+def make_session(pool_size: int) -> requests.Session:
+    """One Session per benchmark run, shared/reused across all worker threads.
+
+    A bare `requests.post(...)` per call opens a brand-new TCP+TLS connection
+    every time -- fine on localhost, but through a real ingress/tunnel that
+    handshake alone can dwarf actual server-side TTFT (measured: ~180ms fresh
+    connection vs ~70ms on a reused one, hitting the same endpoint). A shared,
+    pooled Session amortizes that to once per connection instead of once per
+    request, which is what any real (non-benchmark) client should do too.
+    `pool_maxsize` must cover the concurrency level or the adapter falls back
+    to opening extra unpooled connections above the pool size.
+    """
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 SUMMARY_FIELDNAMES = [
     "concurrency",
@@ -197,6 +217,7 @@ def build_payload(text: str, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def stream_speech_request(
+    session: requests.Session,
     url: str,
     payload: dict[str, Any],
     *,
@@ -215,7 +236,7 @@ def stream_speech_request(
     pcm = bytearray()
 
     try:
-        with requests.post(
+        with session.post(
             url,
             json=payload,
             stream=True,
@@ -385,22 +406,40 @@ def run_concurrency_level(
     texts: list[str],
     concurrency: int,
 ) -> tuple[list[RequestMetrics], ConcurrencySummary]:
-    # Warmup requests are not saved.
-    for i in range(args.warmup):
-        payload = build_payload(texts[0], args)
-        _ = stream_speech_request(
-            url,
-            payload,
-            request_id=-(i + 1),
-            concurrency=concurrency,
-            timeout_s=args.timeout_s,
-            save_dir=None,
-            save_first_n=0,
-            sample_rate=args.sample_rate,
-            bytes_per_sample=args.bytes_per_sample,
-            channels=args.channels,
-            chunk_size=args.chunk_size,
-        )
+    # One pooled Session per concurrency level, shared across the warmup and
+    # every worker thread below -- see make_session().
+    session = make_session(pool_size=max(concurrency, 1))
+
+    # Warmup requests are not saved. Fired CONCURRENTLY (not a sequential
+    # loop) and at least `concurrency` of them -- a sequential loop finishes
+    # each request (returning its connection to the pool as idle) before
+    # starting the next, so it only ever pre-warms ONE connection no matter
+    # how large --warmup is. Firing >= concurrency at once forces the pool to
+    # open that many connections in parallel, so the timed run below starts
+    # with warm connections to reuse instead of some workers paying a fresh
+    # handshake mid-measurement (that's what was inflating p90/p99 here).
+    n_warmup = max(args.warmup, concurrency)
+    with ThreadPoolExecutor(max_workers=concurrency) as warm_executor:
+        warm_futures = [
+            warm_executor.submit(
+                stream_speech_request,
+                session,
+                url,
+                build_payload(texts[0], args),
+                request_id=-(i + 1),
+                concurrency=concurrency,
+                timeout_s=args.timeout_s,
+                save_dir=None,
+                save_first_n=0,
+                sample_rate=args.sample_rate,
+                bytes_per_sample=args.bytes_per_sample,
+                channels=args.channels,
+                chunk_size=args.chunk_size,
+            )
+            for i in range(n_warmup)
+        ]
+        for f in as_completed(warm_futures):
+            f.result()
 
     results: list[RequestMetrics] = []
     start = time.perf_counter()
@@ -414,6 +453,7 @@ def run_concurrency_level(
             futures.append(
                 executor.submit(
                     stream_speech_request,
+                    session,
                     url,
                     payload,
                     request_id=i,
@@ -433,6 +473,7 @@ def run_concurrency_level(
 
     wall_clock_s = time.perf_counter() - start
     summary = summarize_concurrency(concurrency, results, wall_clock_s)
+    session.close()
 
     return results, summary
 

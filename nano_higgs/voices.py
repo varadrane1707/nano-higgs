@@ -17,6 +17,12 @@ Multi-replica: mount the same PVC at ``SPEAKER_SAMPLES_DIR`` on every pod.
 and the shared directory keeps a larger on-disk LRU
 (``HIGGS_VOICES_LRU_DISK``, default 10). Sibling pods pick up new profiles
 lazily on first synthesis; the shared index coordinates eviction.
+
+When there is no shared filesystem, set ``HIGGS_VOICES_S3_BUCKET`` (and
+optionally ``HIGGS_VOICES_S3_PREFIX``, default ``nano-higgs/voices/``).
+``save_voice`` uploads to S3 after the local atomic write, and a cache miss
+downloads from S3 before giving up -- S3 becomes the cross-replica hop the
+local directory can no longer provide.
 """
 
 from __future__ import annotations
@@ -63,13 +69,131 @@ class VoiceError(ValueError):
 
 
 def voices_dir() -> Path:
-    """Where profiles live. ``SPEAKER_SAMPLES_DIR`` is the documented name."""
+    """Where profiles live locally (also the download target for S3 pulls)."""
     raw = os.environ.get("SPEAKER_SAMPLES_DIR") or os.environ.get("HIGGS_VOICES_DIR")
     if not raw:
         raw = str(Path.home() / ".cache" / "nano-higgs" / "speakers")
     p = Path(raw)
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def s3_bucket() -> str | None:
+    return os.environ.get("HIGGS_VOICES_S3_BUCKET") or None
+
+
+def _s3_prefix() -> str:
+    prefix = os.environ.get("HIGGS_VOICES_S3_PREFIX", "nano-higgs/voices/")
+    return prefix if prefix.endswith("/") else prefix + "/"
+
+
+def _s3_key(name: str) -> str:
+    return f"{_s3_prefix()}{name}.safetensors"
+
+
+_s3_client_lock = threading.Lock()
+_s3_client = None
+
+
+def _s3():
+    """Lazily-constructed, process-wide boto3 client. boto3 is only imported
+    when S3 is actually configured, so a purely-local deployment has no new
+    dependency."""
+    global _s3_client
+    if _s3_client is None:
+        with _s3_client_lock:
+            if _s3_client is None:
+                import boto3
+
+                _s3_client = boto3.client("s3")
+    return _s3_client
+
+
+def _s3_upload(name: str, local_path: Path) -> None:
+    bucket = s3_bucket()
+    if not bucket:
+        return
+    _s3().upload_file(str(local_path), bucket, _s3_key(name))
+
+
+def _s3_download_if_missing(name: str) -> bool:
+    """Pull ``<name>.safetensors`` from S3 into the local voices dir if it
+    isn't there yet. Returns True if the voice is now present locally
+    (whether it already was, or was just downloaded)."""
+    dest = voices_dir() / f"{name}.safetensors"
+    if dest.exists():
+        return True
+    bucket = s3_bucket()
+    if not bucket:
+        return False
+    from botocore.exceptions import ClientError
+
+    fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=str(dest.parent))
+    os.close(fd)
+    try:
+        _s3().download_file(bucket, _s3_key(name), tmp)
+    except ClientError as e:
+        os.unlink(tmp)
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey"):
+            return False
+        raise
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, dest)
+    return True
+
+
+def _s3_exists(name: str) -> bool:
+    bucket = s3_bucket()
+    if not bucket:
+        return False
+    from botocore.exceptions import ClientError
+
+    try:
+        _s3().head_object(Bucket=bucket, Key=_s3_key(name))
+        return True
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey"):
+            return False
+        raise
+
+
+def _s3_delete(name: str) -> None:
+    bucket = s3_bucket()
+    if not bucket:
+        return
+    from botocore.exceptions import ClientError
+
+    try:
+        _s3().delete_object(Bucket=bucket, Key=_s3_key(name))
+    except ClientError:
+        logger.exception("failed to delete voice %r from S3 (bucket=%s)", name, bucket)
+
+
+def _s3_sync_all_to_local() -> None:
+    """Pull every voice that exists in S3 but not locally, so
+    ``list_voices()`` reflects what OTHER replicas registered too."""
+    bucket = s3_bucket()
+    if not bucket:
+        return
+    paginator = _s3().get_paginator("list_objects_v2")
+    prefix = _s3_prefix()
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(".safetensors"):
+                continue
+            name = key[len(prefix):-len(".safetensors")]
+            try:
+                _s3_download_if_missing(name)
+            except Exception:
+                logger.exception("failed to sync voice %r from S3", name)
 
 
 def max_uploaded() -> int:
@@ -184,6 +308,13 @@ def _disk_lru():
     return lru
 
 
+def _on_disk_lru_evict(name: str) -> None:
+    _s3_delete(name)
+
+
+register_disk_evict_listener(_on_disk_lru_evict)
+
+
 def save_voice(
     *,
     name: str,
@@ -232,6 +363,10 @@ def save_voice(
             pass
         raise
 
+    # Local write succeeded before cross-replica propagation; S3 upload failures
+    # must surface so callers know sibling replicas will not see this voice.
+    _s3_upload(name, dest)
+
     if disk_lru_enabled():
         lru = _disk_lru()
         lru.touch(name)
@@ -247,6 +382,8 @@ def read_meta(path: Path) -> dict:
 
 def load_voice(name: str, *, want_waveform: bool = False) -> VoiceProfile:
     path = voice_path(name)
+    if not path.exists():
+        _s3_download_if_missing(name)
     if not path.exists():
         raise VoiceError(f"unknown voice {name!r}")
     mtime = path.stat().st_mtime
@@ -273,6 +410,7 @@ def load_voice(name: str, *, want_waveform: bool = False) -> VoiceProfile:
 
 
 def list_voices() -> list[dict]:
+    _s3_sync_all_to_local()
     if disk_lru_enabled():
         _disk_lru().reconcile()
     out = []
@@ -298,12 +436,14 @@ def list_voices() -> list[dict]:
 
 def delete_voice(name: str) -> bool:
     path = voice_path(name)
-    existed = path.exists()
-    if existed:
+    existed_locally = path.exists()
+    existed_remotely = (not existed_locally) and _s3_exists(name)
+    if existed_locally:
         path.unlink()
+    _s3_delete(name)
     if disk_lru_enabled():
         _disk_lru().remove(safe_name(name))
-    return existed
+    return existed_locally or existed_remotely
 
 
 class VoiceRegistry:
@@ -317,6 +457,8 @@ class VoiceRegistry:
     def get(self, name: str) -> VoiceProfile:
         name = safe_name(name)
         path = voice_path(name)
+        if not path.exists():
+            _s3_download_if_missing(name)
         if not path.exists():
             raise VoiceError(f"unknown voice {name!r}")
         mtime = path.stat().st_mtime
@@ -362,7 +504,7 @@ __all__ = [
     "MAX_DURATION_S", "MAX_UPLOAD_BYTES", "MIN_DURATION_S",
     "VoiceError", "VoiceProfile", "VoiceRegistry",
     "check_duration", "codec_fingerprint", "decode_audio", "delete_voice",
-    "list_voices", "load_voice", "disk_lru_enabled", "max_disk_voices", "max_ram_voices",
+    "disk_lru_enabled", "list_voices", "load_voice", "max_disk_voices", "max_ram_voices",
     "max_uploaded", "read_meta", "registration_capacity", "safe_name",
-    "save_voice", "voice_path", "voices_dir",
+    "save_voice", "s3_bucket", "voice_path", "voices_dir",
 ]
