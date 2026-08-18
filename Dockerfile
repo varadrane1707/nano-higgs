@@ -96,7 +96,9 @@ ENV PYTHONPATH=/app \
     HIGGS_NUM_GPUS=1 \
     HIGGS_USE_FP8=1 \
     SPEAKER_SAMPLES_DIR=/models/higgs-voices \
-    SPEAKER_MAX_UPLOADED=1000
+    SPEAKER_MAX_UPLOADED=1000 \
+    HIGGS_VOICES_LRU_RAM=4 \
+    HIGGS_VOICES_LRU_DISK=10
 
 # HIGGS_USE_FP8=1: W8A8 (e4m3) on the 7 per-layer projections. config.py keeps
 # this opt-in pending an accuracy check; it is enabled here because that check
@@ -110,6 +112,10 @@ ENV PYTHONPATH=/app \
 # SPEAKER_SAMPLES_DIR: where registered voice profiles are persisted as
 # .safetensors (nano_higgs/voices.py). MOUNT A VOLUME HERE -- otherwise voices
 # registered via POST /v1/audio/voices die with the container.
+#
+# HIGGS_VOICES_LRU_RAM / HIGGS_VOICES_LRU_DISK: in-process and shared-PVC LRU
+# caps (defaults 4 / 10). Mount the same PVC at SPEAKER_SAMPLES_DIR on every
+# pod so .voice_lru.json coordinates eviction across replicas.
 RUN mkdir -p \
         /root/.cache/huggingface \
         /root/.cache/torch/inductor \

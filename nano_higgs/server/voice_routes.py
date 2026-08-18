@@ -115,12 +115,14 @@ def add_voice_routes(
     ):
         try:
             voices.safe_name(name)
-            existing = voices.list_voices()
-            cap = voices.max_uploaded()
-            if len(existing) >= cap and not voices.voice_path(name).exists():
-                raise voices.VoiceError(
-                    f"voice limit reached ({len(existing)}/{cap}); raise SPEAKER_MAX_UPLOADED or delete one"
-                )
+            if not voices.disk_lru_enabled():
+                existing = voices.list_voices()
+                cap = voices.registration_capacity()
+                if len(existing) >= cap and not voices.voice_path(name).exists():
+                    raise voices.VoiceError(
+                        f"voice limit reached ({len(existing)}/{cap}); "
+                        "raise SPEAKER_MAX_UPLOADED or delete one"
+                    )
 
             data = await audio_sample.read()
             wav, sr = voices.decode_audio(data, audio_sample.filename)

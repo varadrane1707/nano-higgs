@@ -7,42 +7,21 @@ actually conditions on. Both go into a single file:
     ref_codes_delayed : [T, num_codebooks] int32   -- delay-encoded codec codes
     waveform          : [L] float32, 24 kHz mono   -- the reference sample
 
-WHY BOTH, and not just the sample:
-``ref_codes_delayed`` is the expensive artifact. Producing it needs an audio
-decode plus a forward pass through the codec encoder, and it is the ONLY thing
-``ContinuousEngine`` needs at admission time -- the codes are overlaid at the
-``<|ref_audio|>`` placeholder positions during prefill. Persisting it means the
-first request after a server restart costs the same as the thousandth: no
-encoder pass, no warmup request needed. Storing only the waveform would push
-that cost onto the first caller of every voice after every restart.
-
-WHY KEEP THE WAVEFORM TOO:
-The codes are only valid for the codec that produced them. ``codec_fingerprint``
-records which one that was; on mismatch (checkpoint or codebook count changed)
-the codes are stale, and the waveform lets the profile be re-derived instead of
-either erroring or -- much worse -- silently conditioning on garbage. The file
-stays portable across upgrades at the cost of a few hundred KB.
-
-This is NOT a fine-tuned model checkpoint. It is reference conditioning data;
-nothing here changes a single model weight.
-
 Layout on disk (``SPEAKER_SAMPLES_DIR``, default ``~/.cache/nano-higgs/speakers``):
 
     <dir>/<name>.safetensors
+    <dir>/.voice_lru.json          -- shared LRU index for multi-pod PVC
 
-Multi-replica note: ``nano_higgs.server.multi_gpu`` runs one worker process per
-GPU, each with its own memory. Registration happens on whichever replica the
-router picked, so the other replicas have never heard of the new voice. Rather
-than broadcasting, ``VoiceRegistry`` lazily loads on cache miss and revalidates
-on mtime -- so a sibling replica (or a fresh replica, or the same replica after
-a restart) picks the voice up from the shared directory on first use. That only
-works because the derived codes are IN the file; a waveform-only file would
-make every replica pay the encode.
+Multi-replica: mount the same PVC at ``SPEAKER_SAMPLES_DIR`` on every pod.
+``VoiceRegistry`` keeps a small in-RAM LRU (``HIGGS_VOICES_LRU_RAM``, default 4)
+and the shared directory keeps a larger on-disk LRU
+(``HIGGS_VOICES_LRU_DISK``, default 10). Sibling pods pick up new profiles
+lazily on first synthesis; the shared index coordinates eviction.
 """
 
 from __future__ import annotations
 
-import json
+import logging
 import os
 import re
 import subprocess
@@ -56,16 +35,24 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from nano_higgs.voice_lru import (
+    MemoryLRUCache,
+    disk_lru_enabled,
+    max_disk_voices,
+    max_ram_voices,
+    register_disk_evict_listener,
+    shared_disk_lru,
+    unregister_disk_evict_listener,
+)
+
+logger = logging.getLogger(__name__)
+
 FORMAT_VERSION = "1"
 
-# Bounds on what may be registered. Duration is checked against the decoded
-# waveform, not the container header, so a mislabelled file cannot slip past.
 MIN_DURATION_S = 1.0
 MAX_DURATION_S = 30.0
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
-# soundfile handles these in-process. Anything else (AAC/M4A/WebM/MP4) is
-# transcoded by ffmpeg, which the image already ships.
 _SOUNDFILE_EXTS = {".wav", ".wave", ".flac", ".ogg", ".oga", ".opus", ".mp3", ".aiff", ".aif", ".au", ".w64"}
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
@@ -86,19 +73,21 @@ def voices_dir() -> Path:
 
 
 def max_uploaded() -> int:
+    """Hard registration cap when disk LRU is disabled."""
     try:
         return int(os.environ.get("SPEAKER_MAX_UPLOADED", "1000"))
     except ValueError:
         return 1000
 
 
-def safe_name(name: str) -> str:
-    """Validate a voice name that will become a FILENAME.
+def registration_capacity() -> int:
+    """Effective max distinct voices before registration is rejected."""
+    if disk_lru_enabled():
+        return max_disk_voices()
+    return max_uploaded()
 
-    Unvalidated names are a path-traversal write primitive here ("../../x"
-    escapes the directory), so this is a whitelist rather than a sanitiser --
-    a rejected name is better than a silently rewritten one.
-    """
+
+def safe_name(name: str) -> str:
     name = (name or "").strip()
     if not _NAME_RE.match(name):
         raise VoiceError(
@@ -109,22 +98,10 @@ def safe_name(name: str) -> str:
 
 
 def codec_fingerprint(*, model_path: str, num_codebooks: int, sample_rate: int) -> str:
-    """Identity of the codec that produced a set of codes.
-
-    Heuristic on purpose: it captures the knobs that change the code space
-    (checkpoint identity, codebook count, rate). It cannot detect a
-    same-named checkpoint whose weights were swapped underneath it.
-    """
     return f"{Path(model_path).name}|n={num_codebooks}|sr={sample_rate}|v={FORMAT_VERSION}"
 
 
 def decode_audio(data: bytes, filename: str | None = None) -> tuple[torch.Tensor, int]:
-    """Bytes -> (mono float32 ``[L]`` in [-1, 1], sample_rate).
-
-    soundfile in-process where it can; ffmpeg otherwise. ffmpeg is also the
-    fallback when soundfile raises on a supported-looking extension, because
-    browser-recorded ``.wav`` is quite often actually WebM/Opus.
-    """
     if len(data) > MAX_UPLOAD_BYTES:
         raise VoiceError(f"audio is {len(data)} bytes; limit is {MAX_UPLOAD_BYTES} ({MAX_UPLOAD_BYTES // 1024 // 1024} MiB)")
     if not data:
@@ -140,11 +117,11 @@ def decode_audio(data: bytes, filename: str | None = None) -> tuple[torch.Tensor
 
             arr, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
             wav = torch.from_numpy(arr)
-            if wav.ndim == 2:  # [L, C] -> mono
+            if wav.ndim == 2:
                 wav = wav.mean(dim=-1)
             return wav.contiguous(), int(sr)
         except Exception:
-            pass  # fall through to ffmpeg
+            pass
 
     return _decode_with_ffmpeg(data, ext)
 
@@ -184,7 +161,7 @@ def check_duration(wav: torch.Tensor, sample_rate: int) -> float:
 @dataclass
 class VoiceProfile:
     name: str
-    ref_codes_delayed: torch.Tensor  # [T, N] int32/int64
+    ref_codes_delayed: torch.Tensor
     ref_text: str
     waveform: torch.Tensor | None
     sample_rate: int
@@ -201,6 +178,12 @@ def voice_path(name: str) -> Path:
     return voices_dir() / f"{safe_name(name)}.safetensors"
 
 
+def _disk_lru():
+    lru = shared_disk_lru(voices_dir())
+    lru.reconcile()
+    return lru
+
+
 def save_voice(
     *,
     name: str,
@@ -213,22 +196,13 @@ def save_voice(
     model_path: str = "",
     num_codebooks: int = 8,
 ) -> Path:
-    """Write ``<name>.safetensors`` atomically.
-
-    Atomic because sibling replicas lazily read this directory on cache miss
-    (see module docstring): a torn file would be read as a real profile. The
-    tmp file is created in the SAME directory so ``os.replace`` stays on one
-    filesystem and is therefore actually atomic.
-    """
     name = safe_name(name)
     dest = voice_path(name)
 
     tensors = {
-        # int32 is ample -- codebook_size is 1026 -- and halves the file vs int64.
         "ref_codes_delayed": ref_codes_delayed.to(torch.int32).contiguous().cpu(),
         "waveform": waveform.to(torch.float32).contiguous().cpu(),
     }
-    # safetensors metadata is str->str only; numbers are stringified.
     meta = {
         "format_version": FORMAT_VERSION,
         "name": name,
@@ -257,6 +231,12 @@ def save_voice(
         except OSError:
             pass
         raise
+
+    if disk_lru_enabled():
+        lru = _disk_lru()
+        lru.touch(name)
+        lru.evict_if_needed(protect=name)
+
     return dest
 
 
@@ -277,7 +257,7 @@ def load_voice(name: str, *, want_waveform: bool = False) -> VoiceProfile:
             raise VoiceError(f"voice file {path} has no ref_codes_delayed tensor")
         codes = f.get_tensor("ref_codes_delayed")
         wav = f.get_tensor("waveform") if (want_waveform and "waveform" in keys) else None
-    return VoiceProfile(
+    prof = VoiceProfile(
         name=safe_name(name),
         ref_codes_delayed=codes.to(torch.long),
         ref_text=meta.get("ref_text", ""),
@@ -287,14 +267,19 @@ def load_voice(name: str, *, want_waveform: bool = False) -> VoiceProfile:
         path=path,
         mtime=mtime,
     )
+    if disk_lru_enabled():
+        _disk_lru().touch(name)
+    return prof
 
 
 def list_voices() -> list[dict]:
+    if disk_lru_enabled():
+        _disk_lru().reconcile()
     out = []
     for p in sorted(voices_dir().glob("*.safetensors")):
         try:
             meta = read_meta(p)
-        except Exception as e:  # a half-written or foreign file must not 500 the list
+        except Exception as e:
             out.append({"name": p.stem, "error": f"unreadable: {type(e).__name__}"})
             continue
         out.append({
@@ -313,22 +298,21 @@ def list_voices() -> list[dict]:
 
 def delete_voice(name: str) -> bool:
     path = voice_path(name)
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    existed = path.exists()
+    if existed:
+        path.unlink()
+    if disk_lru_enabled():
+        _disk_lru().remove(safe_name(name))
+    return existed
 
 
 class VoiceRegistry:
-    """Per-process cache over the shared voices directory.
-
-    Lazy-loads on miss and revalidates by mtime, which is what lets one
-    replica serve a voice another replica registered (see module docstring).
-    """
+    """Per-process RAM LRU over profiles on the shared voices directory."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cache: dict[str, VoiceProfile] = {}
+        self._load_lock = threading.Lock()
+        self._memory = MemoryLRUCache(max_ram_voices())
+        register_disk_evict_listener(self.invalidate)
 
     def get(self, name: str) -> VoiceProfile:
         name = safe_name(name)
@@ -336,28 +320,49 @@ class VoiceRegistry:
         if not path.exists():
             raise VoiceError(f"unknown voice {name!r}")
         mtime = path.stat().st_mtime
-        with self._lock:
-            hit = self._cache.get(name)
+
+        hit = self._memory.get(name)
+        if hit is not None and hit.mtime == mtime:
+            if disk_lru_enabled():
+                _disk_lru().touch(name)
+            return hit
+
+        with self._load_lock:
+            hit = self._memory.get(name)
             if hit is not None and hit.mtime == mtime:
+                if disk_lru_enabled():
+                    _disk_lru().touch(name)
                 return hit
-        prof = load_voice(name)  # loaded outside the lock; last writer wins
-        with self._lock:
-            self._cache[name] = prof
+
+            prof = load_voice(name)
+
+        self._memory.put(name, prof)
         return prof
 
     def invalidate(self, name: str) -> None:
-        with self._lock:
-            self._cache.pop(name, None)
+        self._memory.pop(safe_name(name))
 
     def stats(self) -> dict:
-        with self._lock:
-            return {"cached": sorted(self._cache), "dir": str(voices_dir())}
+        disk = _disk_lru().stats() if disk_lru_enabled() else None
+        return {
+            "dir": str(voices_dir()),
+            "ram_lru": self._memory.stats(),
+            "disk_lru": None if disk is None else {
+                "max_size": disk.max_size,
+                "count": disk.count,
+                "order": disk.order,
+            },
+        }
+
+    def close(self) -> None:
+        unregister_disk_evict_listener(self.invalidate)
 
 
 __all__ = [
     "MAX_DURATION_S", "MAX_UPLOAD_BYTES", "MIN_DURATION_S",
     "VoiceError", "VoiceProfile", "VoiceRegistry",
     "check_duration", "codec_fingerprint", "decode_audio", "delete_voice",
-    "list_voices", "load_voice", "max_uploaded", "read_meta", "safe_name",
+    "list_voices", "load_voice", "disk_lru_enabled", "max_disk_voices", "max_ram_voices",
+    "max_uploaded", "read_meta", "registration_capacity", "safe_name",
     "save_voice", "voice_path", "voices_dir",
 ]
